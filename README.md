@@ -235,6 +235,14 @@ python -m pytest
 git diff --check
 ```
 
+For an optional comparison with `qemu-img info`, run the following command with `qemu-img` on `PATH`. Use a QEMU build with the listed image drivers and LUKS support. The tests create temporary images, including a sparse VMDK spanning two extents, and build small Bochs and cloop fixtures. The DMG case uses `hdiutil` on macOS and is skipped elsewhere.
+
+```bash
+python -m pytest --no-cov tests/qemu_images.py
+```
+
+The comparison uses `-f vpc` for fixed VHDs because automatic probing can report raw when the only VHD footer is at the end.
+
 For a focused test run without the whole-package coverage gate:
 
 ```bash
