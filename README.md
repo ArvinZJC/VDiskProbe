@@ -299,7 +299,7 @@ Record release changes in [CHANGELOG.md](CHANGELOG.md) and validation results in
 
 ```bash
 python -m pip install --upgrade twine
-release_version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+release_version=$(python -c 'import tomllib; from pathlib import Path; print(tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')
 release_dir="$PWD/dist/release-$release_version"
 test ! -e "$release_dir" && python -m build --outdir "$release_dir"
 python -m twine check --strict "$release_dir"/*

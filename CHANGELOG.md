@@ -33,17 +33,23 @@
 - Raise `RemoteSourceError` if an HTTP `416` response without a total length contradicts an earlier or later response. This prevents false `raw` results.
 - Close HTTP error responses before waiting to retry. Release references to readers and cached data promptly after handling refused or unsatisfied ranges.
 
-## 1.0.2 — 2026-11-13
+## 1.0.2 - 2026-11-13
+
+### Fixed
 
 - Retry transport failures while reading allowed HTTP error responses, and report exhausted retries as `RemoteSourceError`.
 - Include test helpers in the source archive so its test suite can be collected and run after extraction.
 - Honour an explicit replacement stream when reconfiguring logging, including after the previous stream has closed. Reuse the package handler and preserve its destination when no stream is supplied.
 
-## 1.0.1 — 2026-11-09
+## 1.0.1 - 2026-11-09
+
+### Changed
 
 - Defer built-in format loading and heavy HTTP imports until needed on Python 3.15, while retaining eager imports on Python 3.11–3.14 and the existing public API.
 
-## 1.0.0 — 2026-10-16
+## 1.0.0 - 2026-10-16
+
+### Added
 
 - Introduce a dependency-free Python library and CLI for CPython 3.11–3.15, distributed as a wheel and source archive.
 - Detect 13 virtual disk image formats from local paths, binary streams, custom random-access readers, and HTTP/HTTPS URLs: qcow, qcow2, qed, vmdk, vdi, vpc (vhd), vhdx, luks, bochs, parallels, cloop, dmg, and raw as a low-confidence fallback.

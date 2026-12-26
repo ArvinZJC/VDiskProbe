@@ -32,7 +32,8 @@
 
 - Collect user-visible and runtime-facing changes under an undated `## Unreleased` heading in `CHANGELOG.md`.
 - Exclude internal-only test, coverage, formatting, ignore-file, and agent-workflow changes unless they materially affect users.
-- Keep entries newest-first. At release time, replace `Unreleased` with the version and date; do not retain an empty section.
+- List releases newest first. At release time, replace `## Unreleased` with `## <version> - YYYY-MM-DD`. Omit empty sections.
+- Use the applicable level-three headings in the order `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed` and `Security`. Describe each change once, focusing on its effect on users.
 - Describe changes relative to the immediately preceding release. The first release may describe the initial features and public API.
 - Verify release versions and dates against Git tags and the version source defined in the README versioning policy.
 - If older entries need archiving, move complete major-series sections into linked `changelogs/*.md` files without duplicating or rewriting their entries.
