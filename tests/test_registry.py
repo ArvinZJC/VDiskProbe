@@ -28,6 +28,18 @@ class NamedDetector(FormatDetector):
         return self.build_info(source)
 
 
+def test_registry_consumes_iterable_without_testing_truth():
+    class DetectorSequence:
+        def __bool__(self):
+            raise ValueError("ambiguous truth value")
+
+        def __iter__(self):
+            yield NamedDetector("first")
+
+    registry = DetectorRegistry(DetectorSequence())
+    assert registry.detect(ByteSource(io.BytesIO(b"abc"))).format == "first"
+
+
 def test_stable_priority_and_first_match():
     first, second = NamedDetector("first"), NamedDetector("second")
     registry = DetectorRegistry([first, second])

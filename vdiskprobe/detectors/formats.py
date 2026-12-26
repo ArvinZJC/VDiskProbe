@@ -13,6 +13,8 @@ from vdiskprobe.detectors._format_helpers import (
     PARALLELS_MAGICS,
     QCOW_MAGIC,
     QED_MAGIC,
+    QED_SIZE_FIELDS,
+    SECTOR_SIZE,
     VDI_SIGNATURE,
     VHDX_MAGIC,
     VMDK_DESCRIPTOR_READ_SIZE,
@@ -24,6 +26,7 @@ from vdiskprobe.detectors._format_helpers import (
     cluster_size_from_bits as _cluster_size_from_bits,
     is_valid_qed_cluster_size as _is_valid_qed_cluster_size,
     looks_like_vmdk_descriptor as _looks_like_vmdk_descriptor,
+    may_start_vmdk_descriptor as _may_start_vmdk_descriptor,
     nonzero as _nonzero,
     read_u16be as _read_u16be,
     read_u16le as _read_u16le,
@@ -36,6 +39,7 @@ from vdiskprobe.detectors._format_helpers import (
     startswith_any as _startswith_any,
     vdi_header_sizes as _vdi_header_sizes,
     vhdx_metadata_sizes as _vhdx_metadata_sizes,
+    vmdk_descriptor_text as _vmdk_descriptor_text,
     vmdk_descriptor_virtual_size as _vmdk_descriptor_virtual_size,
     vmdk_sparse_sizes as _vmdk_sparse_sizes,
     vpc_dynamic_cluster_size as _vpc_dynamic_cluster_size,
@@ -106,17 +110,15 @@ class QedDetector(FormatDetector):
 
     def detect(self, source: ByteSource) -> ImageInfo | None:
         """Detect QED images."""
-        header = source.read(0, 56)
-        if len(header) >= 4 and header[:4] == QED_MAGIC:
+        if source.read(0, 4) != QED_MAGIC:
+            return None
+        header = source.read(0, QED_SIZE_FIELDS.size)
+        if len(header) < QED_SIZE_FIELDS.size:
+            return self.build_info(source)
+        cluster_size, virtual_size = QED_SIZE_FIELDS.unpack(header)
+        if not _is_valid_qed_cluster_size(cluster_size):
             cluster_size = None
-            virtual_size = None
-            if len(header) >= 56:
-                candidate_cluster_size = _read_u32le(header[4:8])
-                if _is_valid_qed_cluster_size(candidate_cluster_size):
-                    cluster_size = candidate_cluster_size
-                virtual_size = _nonzero(_read_u64le(header[48:56]))
-            return self.build_info(source, virtual_size=virtual_size, cluster_size=cluster_size)
-        return None
+        return self.build_info(source, virtual_size=virtual_size, cluster_size=cluster_size)
 
 
 class VmdkDetector(FormatDetector):
@@ -128,11 +130,16 @@ class VmdkDetector(FormatDetector):
 
     def detect(self, source: ByteSource) -> ImageInfo | None:
         """Detect VMDK images."""
-        header = source.read(0, VMDK_DESCRIPTOR_READ_SIZE)
+        # Reuse the qcow prefix when it contains the complete sparse header.
+        header = source.read(0, 28)
         if len(header) >= 4 and header[:4] in VMDK_MAGICS:
             virtual_size, cluster_size = _vmdk_sparse_sizes(header)
             return self.build_info(source, virtual_size=virtual_size, cluster_size=cluster_size)
-        if _looks_like_vmdk_descriptor(header):
+        if not _may_start_vmdk_descriptor(header):
+            return None
+        header = source.read(0, VMDK_DESCRIPTOR_READ_SIZE)
+        text = _vmdk_descriptor_text(header)
+        if _looks_like_vmdk_descriptor(text):
             source_size = source.get_size()
             try:
                 complete = (
@@ -146,7 +153,7 @@ class VmdkDetector(FormatDetector):
                 source,
                 confidence=0.95,
                 details={"descriptor": True},
-                virtual_size=_vmdk_descriptor_virtual_size(header) if complete else None,
+                virtual_size=_vmdk_descriptor_virtual_size(text) if complete else None,
             )
         return None
 
@@ -160,7 +167,11 @@ class VdiDetector(FormatDetector):
 
     def detect(self, source: ByteSource) -> ImageInfo | None:
         """Detect VDI images."""
-        header = source.read(0, 384)
+        # Two sectors cover the usual VHD dynamic header. Keep small footers in
+        # the same bounded prefix for readers that cannot seek beyond offset zero.
+        size = source.get_size()
+        probe_size = size if size is not None and 1024 < size <= ByteSource.CACHEABLE_READ_LIMIT else 1024
+        header = source.read(0, probe_size)
         if len(header) < 72:
             return None
         if _read_u32le(header[64:68]) != VDI_SIGNATURE:
@@ -274,7 +285,6 @@ class ParallelsDetector(FormatDetector):
 
     format_name = "parallels"
     description = "Parallels expandable disk image"
-    read_only = True
     priority = 90
 
     def detect(self, source: ByteSource) -> ImageInfo | None:
@@ -290,7 +300,7 @@ class ParallelsDetector(FormatDetector):
                 sectors = _read_u64le(header[36:44])
                 if not extended:
                     sectors &= 4294967295
-                virtual_size = _sector_bytes(_nonzero(sectors))
+                virtual_size = _sector_bytes(sectors)
                 cluster_size = _sector_bytes(_nonzero(tracks))
             return self.build_info(source, details=details, virtual_size=virtual_size, cluster_size=cluster_size)
         return None
@@ -352,7 +362,11 @@ class RawDetector(FormatDetector):
 
     def detect(self, source: ByteSource) -> ImageInfo | None:
         """Return a low-confidence raw fallback."""
-        return self.build_info(source, confidence=0.1, virtual_size=source.get_size())
+        size = source.get_size()
+        if size is not None:
+            # QEMU exposes a partial final sector as a full sector to the guest.
+            size = (size + SECTOR_SIZE - 1) // SECTOR_SIZE * SECTOR_SIZE
+        return self.build_info(source, confidence=0.1, virtual_size=size)
 
 
 BUILTIN_DETECTORS = [

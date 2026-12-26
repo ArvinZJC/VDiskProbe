@@ -3,6 +3,7 @@
 
 """Base classes for format detectors."""
 
+import logging
 from collections.abc import Iterable, Mapping
 from typing import Any, TypedDict
 from vdiskprobe.errors import RangeNotSupportedError
@@ -132,8 +133,9 @@ class DetectorRegistry:
             Initial detector sequence.
         """
         self._detectors = []
-        for detector in detectors or []:
-            self.register(detector)
+        if detectors is not None:
+            for detector in detectors:
+                self.register(detector)
 
     def register(self, detector: FormatDetector) -> FormatDetector:
         """Register a detector and keep the registry sorted by priority.
@@ -170,23 +172,33 @@ class DetectorRegistry:
         RuntimeError
             If the registry does not include a fallback detector.
         """
+        debug = LOG.isEnabledFor(logging.DEBUG)
         range_error = None
-        for detector in self._detectors:
-            if range_error is not None and detector.format_name == "raw":
+        try:
+            for detector in self._detectors:
+                if range_error is not None and detector.format_name == "raw":
+                    raise range_error
+                if debug:
+                    LOG.debug("trying detector=%s source=%s", detector.__class__.__name__, source.name)
+                try:
+                    info = detector.detect(source)
+                except RangeNotSupportedError as exc:
+                    range_error = exc
+                    continue
+                if info is not None:
+                    if debug:
+                        LOG.debug(
+                            "detector=%s matched format=%s source=%s",
+                            detector.__class__.__name__,
+                            info.format,
+                            source.name,
+                        )
+                    return info
+            if range_error is not None:
                 raise range_error
-            LOG.debug("trying detector=%s source=%s", detector.__class__.__name__, source.name)
-            try:
-                info = detector.detect(source)
-            except RangeNotSupportedError as exc:
-                range_error = exc
-                continue
-            if info is not None:
-                LOG.debug(
-                    "detector=%s matched format=%s source=%s", detector.__class__.__name__, info.format, source.name
-                )
-                return info
-        if range_error is not None:
-            raise range_error
+        finally:
+            # The deferred exception's traceback points back to this frame and its byte source.
+            del range_error
         raise RuntimeError("registry does not include a fallback raw detector")
 
     def describe_formats(self) -> list[DetectorMetadata]:

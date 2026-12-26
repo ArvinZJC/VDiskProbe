@@ -75,6 +75,16 @@ def test_url_recognition(value, expected):
     assert is_http_url(value) is expected
 
 
+@pytest.mark.parametrize("port", ["65536", "9" * 25, "invalid"])
+def test_invalid_port_rejected_before_transport(port):
+    with pytest.raises(InvalidSourceError, match="URL"):
+        HttpRangeReader(f"https://[::1]:{port}/disk", opener=Opener())
+
+
+def test_maximum_port_with_user_info():
+    assert is_http_url("https://user:pass@[::1]:65535/disk")
+
+
 @pytest.mark.parametrize("status, offset, expected", [(206, 1, b"abc"), (200, 0, b"abc"), (416, 100, b"")])
 def test_bounded_range_read(status, offset, expected):
     response = Response(status, b"abcdef", {"Content-Range": "bytes */100" if status == 416 else "bytes 1-3/100"})
@@ -159,6 +169,7 @@ def test_size_probe_before_head_with_unsupported_head(status):
         ([Response(200, b"")], 0),
         ([Response(416, b"", {"Content-Range": "bytes */0"})], 0),
         ([Response(200, b"a", {"Content-Length": "invalid"}), Response(200, b"", {"Content-Length": "91"})], 91),
+        ([Response(200, b"a", {"Content-Length": "-1"}), Response(200, b"", {"Content-Length": "91"})], 91),
     ],
 )
 def test_size_discovery_paths(responses, expected):

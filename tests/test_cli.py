@@ -8,6 +8,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import runpy
 import struct
 import subprocess
 import sys
@@ -27,7 +28,19 @@ def isolate_logger():
     state = logger.handlers[:], logger.level, logger.propagate
     logger.handlers.clear()
     yield
-    logger.handlers[:], logger.level, logger.propagate = state
+    logger.handlers[:], level, logger.propagate = state
+    logger.setLevel(level)
+
+
+def test_module_entry_point_and_import(monkeypatch, capsys: pytest.CaptureFixture[str]):
+    monkeypatch.setattr("sys.argv", ["vdiskprobe", "--list-formats"])
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_module("vdiskprobe", run_name="__main__")
+    assert exc.value.code == 0
+    out: str = capsys.readouterr().out
+    assert "qcow2" in out
+    runpy.run_module("vdiskprobe.__main__", run_name="module_import_check")
+    assert capsys.readouterr().out == ""
 
 
 @pytest.mark.parametrize(

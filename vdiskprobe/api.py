@@ -41,7 +41,7 @@ def inspect_source(source: object, registry: DetectorRegistry | None = None, nam
         Explicit detector registry. The built-in default registry is used
         when omitted.
     name : str, optional
-        Friendly source name shown in detection results.
+        Name for a newly wrapped reader. An existing ``ByteSource`` keeps its own name.
 
     Returns
     -------
@@ -49,7 +49,7 @@ def inspect_source(source: object, registry: DetectorRegistry | None = None, nam
         Detected image information record.
     """
     byte_source = source if isinstance(source, ByteSource) else ByteSource(source, name=name)
-    active_registry = registry or get_default_registry()
+    active_registry = get_default_registry() if registry is None else registry
     return active_registry.detect(byte_source)
 
 
@@ -63,7 +63,7 @@ def detect(source: object, registry: DetectorRegistry | None = None, name: str |
     registry : DetectorRegistry, optional
         Explicit detector registry.
     name : str, optional
-        Friendly source name shown in the resulting ``ImageInfo``.
+        Name for a newly wrapped reader. An existing ``ByteSource`` keeps its own name.
 
     Returns
     -------
@@ -88,7 +88,7 @@ def detect_path(path: str | os.PathLike[str], registry: DetectorRegistry | None 
 
     Parameters
     ----------
-    path : str
+    path : str or os.PathLike[str]
         Path or URL to an image file.
     registry : DetectorRegistry, optional
         Explicit detector registry.

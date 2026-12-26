@@ -21,21 +21,31 @@ VHDX_REGION_TABLE_OFFSETS = (196608, 262144)
 VHDX_VIRTUAL_DISK_SIZE_GUID = uuid.UUID("2FA54224-CD1B-4876-B211-5DBED83BF4B8").bytes_le
 VHDX_MAX_TABLE_ENTRIES = 2047
 VHDX_METADATA_TABLE_ENTRY_SIZE = 32
+VMDK_DESCRIPTOR_MAGIC = b"# Disk DescriptorFile"
 VMDK_DESCRIPTOR_READ_SIZE = 64 * 1024
-QCOW_MAGIC = b"QFI\xfb"
-QED_MAGIC = b"QED\x00"
-VHDX_MAGIC = b"vhdxfile"
+QCOW_MAGIC: bytes = b"QFI\xfb"
+QED_MAGIC: bytes = b"QED\x00"
+# Cluster size at byte 4 and image size at byte 48.
+QED_SIZE_FIELDS = struct.Struct("<4xI40xQ")
+VHDX_MAGIC: bytes = b"vhdxfile"
 VDI_SIGNATURE = 3201962111
 VMDK_MAGICS = (b"KDMV", b"COWD", b"VMDK")
 VPC_COOKIES = (b"conectix", b"connectix")
-VPC_DYNAMIC_COOKIE = b"cxsparse"
+VPC_DYNAMIC_COOKIE: bytes = b"cxsparse"
 PARALLELS_MAGICS = (b"WithoutFreeSpace", b"WithouFreSpacExt")
 BOCHS_MAGIC: bytes = b"Bochs Virtual HD Image"
 BOCHS_SPARSE_MAGIC = 38177486
-LUKS_MAGIC = b"LUKS\xba\xbe"
-DMG_MAGIC = b"koly"
-CLOOP_MAGIC = b"#!/bin/sh\n#V2.0 Format\nmodprobe cloop file=$0 && mount -r -t iso9660 /dev/cloop $1\n"
-VMDK_EXTENT_RE = re.compile(b"^[ \\t]*(?:RW|RDONLY|NOACCESS)[ \\t]+(\\d+)[ \\t]+\\S+", re.IGNORECASE | re.MULTILINE)
+LUKS_MAGIC: bytes = b"LUKS\xba\xbe"
+DMG_MAGIC: bytes = b"koly"
+CLOOP_MAGIC: bytes = b"#!/bin/sh\n#V2.0 Format\nmodprobe cloop file=$0 && mount -r -t iso9660 /dev/cloop $1\n"
+# Never cross LF. Match incomplete extent lines too, so a missing count or type invalidates the total.
+VMDK_EXTENT_RE = re.compile(
+    rb"^[ \t\v\f\r]*(?:RW|RDONLY|NOACCESS)"
+    rb"(?:[ \t\v\f\r]+[+]?([0-9]+)"
+    rb"(?:[ \t\v\f\r]+\S|(?:FLAT|SPARSE|VMFS|VMFSSPARSE|SESPARSE)(?!\S))"
+    rb"|(?=\s|$))",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def read_u32be(data: bytes) -> int:
@@ -84,7 +94,7 @@ def sector_bytes(sectors: int | None) -> int | None:
     """Convert a sector count to bytes."""
     if sectors is None:
         return None
-    return int(str(sectors)) * SECTOR_SIZE
+    return sectors * SECTOR_SIZE
 
 
 def is_power_of_two(value: int) -> bool:
@@ -97,12 +107,40 @@ def is_valid_qed_cluster_size(value: int) -> bool:
     return 4096 <= value <= 64 * 1024 * 1024 and is_power_of_two(value)
 
 
+def may_start_vmdk_descriptor(data: bytes) -> bool:
+    """Reserve the descriptor window for plausible text preambles."""
+    if data.startswith(VMDK_DESCRIPTOR_MAGIC):
+        return True
+    if b"\0" in data[:2]:
+        if data.startswith(b"\0\0"):
+            return False
+        # Check the low bytes of UTF-16 preambles without dropping padding.
+        data = data[1::2] if data.startswith(b"\0") else data[::2]
+    prefix = data.lstrip()
+    if prefix.startswith(b"#!"):
+        return False
+    # The first version line may straddle the probe after leading whitespace.
+    if prefix and b"version=".startswith(prefix):
+        return True
+    return data.isspace() or prefix.startswith(
+        (b"#", b"version", b"CID", b"parentCID", b"createType", b"encoding", b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")
+    )
+
+
+def vmdk_descriptor_text(data: bytes) -> bytes:
+    """Stop at the descriptor terminator and retain NUL-interleaved text."""
+    if b"\0" not in data:
+        return data
+    if b"\0" in data[:2] or data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        # Two adjacent zero bytes can straddle UTF-16 code units.
+        encoding = "utf-16-be" if data.startswith((b"\0", b"\xfe\xff")) else "utf-16-le"
+        return data.decode(encoding, "replace").partition("\0")[0].encode("ascii", "replace")
+    return data.partition(b"\0")[0]
+
+
 def looks_like_vmdk_descriptor(data: bytes) -> bool:
     """Check whether text resembles a VMDK descriptor file."""
-    cleaned = data.replace(b"\x00", b"")
-    if b"# Disk DescriptorFile" in cleaned:
-        return True
-    return b"createType=" in cleaned and b"CID=" in cleaned
+    return VMDK_DESCRIPTOR_MAGIC in data or (b"createType=" in data and b"CID=" in data)
 
 
 def startswith_any(data: bytes, candidates: tuple) -> bool:
@@ -117,9 +155,9 @@ def vmdk_descriptor_virtual_size(data: bytes) -> int | None:
     """Extract a virtual disk size from VMDK descriptor extent lines."""
     total_sectors = 0
     digit_limit = sys.get_int_max_str_digits() or sys.int_info.default_max_str_digits
-    for match in VMDK_EXTENT_RE.finditer(data.replace(b"\x00", b"")):
-        digits = match.group(1)
-        if len(digits) > digit_limit:
+    # The 64 KiB window bounds the list. An unmatched count is an empty capture.
+    for digits in VMDK_EXTENT_RE.findall(data):
+        if not digits or len(digits) > digit_limit:
             return None
         total_sectors += int(digits)
     result = total_sectors * SECTOR_SIZE if total_sectors else None
@@ -151,14 +189,19 @@ def vdi_header_sizes(header: bytes, major: int, minor: int) -> tuple[int | None,
         return None, None
     if len(header) < offset + 12:
         return None, None
-    return nonzero(read_u64le(header[offset : offset + 8])), nonzero(read_u32le(header[offset + 8 : offset + 12]))
+    return read_u64le(header[offset : offset + 8]), nonzero(read_u32le(header[offset + 8 : offset + 12]))
 
 
 def vpc_footer_virtual_size(footer: bytes) -> int | None:
-    """Extract the current VHD size from a 512-byte footer."""
+    """Read guest capacity using the creator and geometry recorded in the VHD footer."""
     if len(footer) < 56:
         return None
-    return nonzero(read_u64be(footer[48:56]))
+    if len(footer) >= 60 and footer[28:32] in (b"vpc ", b"qemu"):
+        cylinders, heads, sectors = struct.unpack_from(">HBB", footer, 56)
+        # Maximum CHS geometry signals that the current size field takes precedence.
+        if cylinders and heads and sectors and (cylinders, heads, sectors) != (65535, 16, 255):
+            return sector_bytes(cylinders * heads * sectors)
+    return read_u64be(footer[48:56])
 
 
 def vpc_footer_disk_type(footer: bytes) -> int | None:
@@ -223,7 +266,7 @@ def vhdx_metadata_region(source: ByteSource) -> tuple[int, int] | None:
                 continue
             offset = read_u64le(entry[16:24])
             length = read_u32le(entry[24:28])
-            if offset and length:
+            if offset and length >= 32:
                 return offset, length
     return None
 
@@ -238,11 +281,14 @@ def vhdx_metadata_sizes(source: ByteSource) -> tuple[int | None, int | None]:
     if len(header) < 32 or header[:8] != b"metadata":
         return None, None
     entry_count = read_u16le(header[10:12])
-    if entry_count > VHDX_MAX_TABLE_ENTRIES:
+    table_end = 32 + entry_count * VHDX_METADATA_TABLE_ENTRY_SIZE
+    if entry_count > VHDX_MAX_TABLE_ENTRIES or table_end > metadata_length:
         return None, None
     virtual_size = None
     cluster_size = None
-    entries = read_optional_metadata(source, metadata_offset + 32, entry_count * VHDX_METADATA_TABLE_ENTRY_SIZE)
+    # A repeated item must not trigger another remote read, even after a short response.
+    seen = set()
+    entries = read_optional_metadata(source, metadata_offset + 32, table_end - 32)
     for index in range(entry_count):
         entry = entries[index * VHDX_METADATA_TABLE_ENTRY_SIZE : (index + 1) * VHDX_METADATA_TABLE_ENTRY_SIZE]
         if len(entry) < VHDX_METADATA_TABLE_ENTRY_SIZE:
@@ -250,16 +296,18 @@ def vhdx_metadata_sizes(source: ByteSource) -> tuple[int | None, int | None]:
         item_id = entry[:16]
         item_offset = read_u32le(entry[16:20])
         item_length = read_u32le(entry[20:24])
-        if item_length == 0 or item_offset + item_length > metadata_length:
+        if item_id in seen or item_offset < table_end or item_offset + item_length > metadata_length:
             continue
         if item_id == VHDX_FILE_PARAMETERS_GUID and item_length >= 4:
+            seen.add(item_id)
             item = read_optional_metadata(source, metadata_offset + item_offset, 4)
             if len(item) >= 4:
                 cluster_size = nonzero(read_u32le(item))
         elif item_id == VHDX_VIRTUAL_DISK_SIZE_GUID and item_length >= 8:
+            seen.add(item_id)
             item = read_optional_metadata(source, metadata_offset + item_offset, 8)
             if len(item) >= 8:
-                virtual_size = nonzero(read_u64le(item))
+                virtual_size = read_u64le(item)
     return virtual_size, cluster_size
 
 

@@ -116,3 +116,15 @@ def test_library_opened_file_is_closed(monkeypatch, failing):
     else:
         assert api.detect_path("disk").format == "raw"
     assert handle.closed
+
+
+def test_empty_custom_registry_does_not_enable_builtin_detection():
+    class SizedRegistry(DetectorRegistry):
+        def __len__(self):
+            return len(self.describe_formats())
+
+    registry = SizedRegistry()
+    with pytest.raises(RuntimeError):
+        api.detect(io.BytesIO(b"data"), registry)
+    registry.register(CustomDetector())
+    assert api.detect(io.BytesIO(b"data"), registry).format == "custom"

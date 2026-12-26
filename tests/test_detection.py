@@ -281,6 +281,44 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual("dmg", info.format)
         self.assertEqual(4096 * 512, info.virtual_size)
 
+    def test_raw_sector_rounding(self):
+        """Keep the exact byte length separate from guest-visible sectors."""
+        for length, capacity in ((0, 0), (1, 512), (511, 512), (512, 512), (513, 1024)):
+            info = detect(io.BytesIO(b"x" * length))
+            self.assertEqual(("raw", length, capacity), (info.format, info.file_size, info.virtual_size))
+
+    def test_vhd_creator_size_rules(self):
+        """Only Virtual PC and older QEMU creators use non-saturated geometry."""
+        for creator, expected in ((b"vpc ", 8390656), (b"qemu", 8390656), (b"qem2", 8388608), (b"win ", 8388608)):
+            footer = bytearray(512)
+            footer[:8] = b"conectix"
+            footer[28:32] = creator
+            struct.pack_into(">QHBB", footer, 48, 8388608, 241, 4, 17)
+            self.assertEqual(expected, detect(io.BytesIO(to_bytes(footer))).virtual_size)
+            for geometry in (b"\xff\xff\x10\xff", b"\0" * 4):
+                footer[56:60] = geometry
+                self.assertEqual(8388608, detect(io.BytesIO(to_bytes(footer))).virtual_size)
+
+    def test_parallels_driver_supports_writes(self):
+        """Match the QEMU driver capability in detection and format listings."""
+        self.assertFalse(detect(io.BytesIO(b"WithoutFreeSpace")).read_only)
+        formats = {item["format"]: item["read_only"] for item in self.registry.describe_formats()}
+        self.assertFalse(formats["parallels"])
+        self.assertTrue(formats["bochs"])
+
+    def test_descriptor_preamble_boundary(self):
+        """A version line can straddle the initial probe after a blank line."""
+        descriptor = b'version=1\nCID=12345678\ncreateType="monolithicFlat"\nRW 2 FLAT disk\n'
+        for spaces in range(20, 34):
+            info = detect(io.BytesIO(b" " * spaces + b"\n" + descriptor))
+            self.assertEqual(("vmdk", 1024), (info.format, info.virtual_size))
+
+    def test_descriptor_terminator(self):
+        """Ignore unrelated extent lines after the end of the text."""
+        for terminator in (b"\0", b"\0\0"):
+            text = b"# Disk DescriptorFile\nRW 2 FLAT disk\n" + terminator + b"\nRW 12 FLAT other\n"
+            self.assertEqual(1024, detect(io.BytesIO(text)).virtual_size)
+
     def test_raw_fallback(self):
         """Fall back to raw when no detector matches."""
         info = detect(io.BytesIO(b"plain-data"), registry=self.registry, name="raw.img")

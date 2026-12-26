@@ -111,7 +111,7 @@ def test_parallels_extended_sizes_and_sparse_bochs():
     assert info.details == {"extended": True}
     assert info.virtual_size == (2**32 + 3) * 512
     assert info.cluster_size == 4096
-    assert info.read_only
+    assert not info.read_only
     info = inspect(struct.pack("<I", 0x02468ACE))
     assert (info.format, info.details, info.read_only) == ("bochs", {"subformat": "sparse"}, True)
 
@@ -129,18 +129,20 @@ def test_vhdx_metadata_reads_only_required_known_fields():
     struct.pack_into("<Q", payload, 0x30020, metadata)
     struct.pack_into("<I", payload, 0x30028, 0xFFFFFFFF)
     payload[metadata : metadata + 8] = b"metadata"
-    struct.pack_into("<H", payload, metadata + 10, 2)
+    struct.pack_into("<H", payload, metadata + 10, 3)
     payload[metadata + 32 : metadata + 48] = uuid.UUID("CAA16737-FA36-4D43-B3B6-33F0AA44E76B").bytes_le
     struct.pack_into("<II", payload, metadata + 48, 128, 0xFFFFFF00)
     payload[metadata + 64 : metadata + 80] = b"unknown-field-id"
     struct.pack_into("<II", payload, metadata + 80, 132, 0xFFFFFF00)
+    payload[metadata + 96 : metadata + 112] = payload[metadata + 32 : metadata + 48]
+    struct.pack_into("<II", payload, metadata + 112, 136, 4)
     struct.pack_into("<I", payload, metadata + 128, 65536)
     reader = CountingReader(payload)
     result = build_default_registry().detect(ByteSource(reader))
     assert result.format == "vhdx"
     assert result.cluster_size == 65536
     assert max(size for _, size in reader.requests) <= 65536
-    assert not any(offset == metadata + 132 for offset, _ in reader.requests)
+    assert not any(offset >= metadata + 132 for offset, _ in reader.requests)
 
 
 def test_oversized_descriptor_metadata_remains_unknown():
@@ -151,3 +153,59 @@ def test_oversized_descriptor_metadata_remains_unknown():
     # Multiplication can cross the interpreter's decimal serialisation limit.
     payload = b"# Disk DescriptorFile\nRW " + b"9" * 4300 + b" FLAT huge\n"
     assert inspect(payload).virtual_size is None
+
+
+@pytest.mark.parametrize(
+    "prefix,expected",
+    [(b"\0" * (63 * 512), "raw"), (b"vhdxfile", "vhdx"), (b"data ", "raw"), (b"# comment\0\0", "raw")],
+    ids=["guest-sector", "vhdx", "text", "binary-padding"],
+)
+def test_embedded_descriptor_does_not_hide_outer_format(prefix, expected):
+    assert inspect(prefix + b"# Disk DescriptorFile\nRW 12 FLAT disk\n").format == expected
+
+
+@pytest.mark.parametrize("prefix", [b"# comment\n" * 20, b" " * 80, b"\xef\xbb\xbf", b""])
+def test_descriptor_preambles(prefix):
+    text = prefix + b'version=1\nCID=12345678\ncreateType="monolithicFlat"\nRW 2 FLAT disk\n'
+    info = inspect(text)
+    assert (info.format, info.virtual_size) == ("vmdk", 1024)
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-be", "utf-16-le"])
+def test_nul_interleaved_descriptor(encoding):
+    info = inspect("# Disk DescriptorFile\nRW 2 FLAT disk\n".encode(encoding))
+    assert (info.format, info.virtual_size) == ("vmdk", 1024)
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-be", "utf-16-le"])
+@pytest.mark.parametrize("prefix", ["", "\ufeff", "# 一\n", " " * 20])
+def test_utf16_descriptor_uses_aligned_terminator(encoding, prefix):
+    text = prefix + '# Disk DescriptorFile\nRW 8192 FLAT "一.vmdk" 0\nRW 2048 FLAT "two.vmdk" 0\n'
+    info = inspect((text + '\0\nRW 4 FLAT "ignored.vmdk" 0\n').encode(encoding))
+    assert (info.format, info.virtual_size) == ("vmdk", 5 * 1024 * 1024)
+
+
+@pytest.mark.parametrize(
+    "prefix,expected,count", [(b"\0", "raw", 4), (b" ", "raw", 4), (b"KDMV", "vmdk", 1), (b"conectix", "vpc", 2)]
+)
+def test_binary_probe_budget(prefix, expected, count):
+    reader = CountingReader(prefix.ljust(131072, b"\0"))
+    assert build_default_registry().detect(ByteSource(reader)).format == expected
+    assert len(reader.requests) <= count
+    assert sum(size for _, size in reader.requests) <= 2100
+
+
+@pytest.mark.parametrize(
+    "header,length",
+    [
+        (b"QED\0", 56),
+        (b"WithoutFreeSpace", 44),
+        (b"conectix", 56),
+        (b"\0" * 64 + struct.pack("<II", 0xBEDA107F, 0x10001), 380),
+    ],
+    ids=["qed", "parallels", "vpc", "vdi"],
+)
+def test_zero_capacity_and_incomplete_fields(header, length):
+    data = header.ljust(length, b"\0")
+    assert inspect(data[:-1]).virtual_size is None
+    assert inspect(data).virtual_size == 0

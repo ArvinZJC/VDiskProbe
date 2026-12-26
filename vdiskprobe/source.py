@@ -7,6 +7,7 @@ import os
 from collections.abc import Callable
 from typing import Any
 from vdiskprobe.errors import InvalidSourceError
+from vdiskprobe.http_source import HttpRangeReader
 
 
 class ByteSource:
@@ -52,6 +53,7 @@ class ByteSource:
         self._prefix_size = 0
         self._size = None
         self._size_known = False
+        self._stat_result = None
         self._disk_size = None
         self._disk_size_known = False
         self.name = name or getattr(reader, "name", None)
@@ -92,22 +94,30 @@ class ByteSource:
             raise ValueError("size must be >= 0")
         if size == 0:
             return b""
-        cacheable = size <= self.CACHEABLE_READ_LIMIT
-        cache_key = (offset, size)
-        if cacheable:
-            if offset + size <= self._prefix_size:
+        cache_key = None
+        if size <= self.CACHEABLE_READ_LIMIT:
+            # A short read alone cannot establish EOF. A known complete prefix can.
+            if offset + size <= self._prefix_size or (self._cache and self._size == self._prefix_size):
                 return self._prefix_data[offset : offset + size]
+            cache_key = (offset, size)
             if cache_key in self._cache:
                 return self._cache[cache_key]
         data = self._read_uncached(offset, size)
-        data = _coerce_bytes(data)
-        if len(data) > size:
+        if not isinstance(data, bytes):
+            data = _coerce_bytes(data)
+        length = len(data)
+        if length > size:
             data = data[:size]
-        if cacheable:
+            length = len(data)
+        if cache_key is not None:
             self._cache[cache_key] = data
-            if offset == 0 and len(data) > self._prefix_size:
-                self._prefix_data = data
-                self._prefix_size = len(data)
+            if offset == 0:
+                if length > self._prefix_size:
+                    self._prefix_data = data
+                    self._prefix_size = length
+                # HTTP can establish the total before the first explicit size probe.
+                if isinstance(self._reader, HttpRangeReader):
+                    self._size = self._reader.known_size
         return data
 
     def get_size(self) -> int | None:
@@ -121,6 +131,10 @@ class ByteSource:
         if not self._size_known:
             self._size = self._discover_size()
             self._size_known = True
+        elif self._size is None and isinstance(self._reader, HttpRangeReader):
+            # A later range can supply a total after the initial size probe failed.
+            # The HTTP reader caches discovery, including an unknown result.
+            self._size = self._reader.size()
         return self._size
 
     def get_disk_size(self) -> int | None:
@@ -201,12 +215,10 @@ class ByteSource:
             return int(len(self._reader))
         except (AttributeError, TypeError):
             pass
-        fileno: Callable[[], int] | None = getattr(self._reader, "fileno", None)
-        if fileno is not None:
-            try:
-                return int(os.fstat(fileno()).st_size)
-            except (IOError, OSError, TypeError, ValueError):
-                pass
+        stat_result = self._file_stat()
+        if stat_result is not None:
+            return int(stat_result.st_size)
+
         if hasattr(self._reader, "seek") and hasattr(self._reader, "tell"):
             position = None
             try:
@@ -232,21 +244,36 @@ class ByteSource:
             ``int`` allocated byte size, or ``None`` when allocation cannot
             be inspected.
         """
+        stat_result = self._file_stat()
+        if stat_result is None:
+            return None
+        blocks = getattr(stat_result, "st_blocks", None)
+        if blocks is not None:
+            return int(blocks) * 512
+        return int(stat_result.st_size)
+
+    def _file_stat(self) -> os.stat_result | None:
+        """Reuse a successful file status lookup for length and allocation."""
+        if self._stat_result is not None:
+            return self._stat_result
         fileno: Callable[[], int] | None = getattr(self._reader, "fileno", None)
         if fileno is not None:
+            # Before the first seek/read, pending writes can make fstat report a stale length.
+            if not self._cache:
+                mode = getattr(self._reader, "mode", None)
+                if isinstance(mode, str) and "+" in mode:
+                    flush = getattr(self._reader, "flush", None)
+                    if callable(flush):
+                        flush()
             try:
-                stat_result = os.fstat(fileno())
-                blocks = getattr(stat_result, "st_blocks", None)
-                if blocks is not None:
-                    return int(str(blocks)) * 512
-                return int(stat_result.st_size)
+                self._stat_result = os.fstat(fileno())
             except (IOError, OSError, TypeError, ValueError):
                 pass
-        return None
+        return self._stat_result
 
 
 def _coerce_bytes(data: Any) -> bytes:
-    """Normalise reader results to bytes at the input boundary.
+    """Convert non-bytes reader results to bytes at the input boundary.
 
     Parameters
     ----------
@@ -260,8 +287,6 @@ def _coerce_bytes(data: Any) -> bytes:
     """
     if data is None:
         return b""
-    if isinstance(data, bytes):
-        return data
     if isinstance(data, str):
         return data.encode("latin-1")
     if isinstance(data, (bytearray, memoryview)):

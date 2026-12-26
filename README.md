@@ -51,9 +51,15 @@ Unknown values are `None` in Python and `null` in JSON. On systems without files
 
 `raw` is a fallback with confidence `0.1`, meaning no recognised signature matched. It is not proof of a raw image. VMDK descriptor and cloop script heuristics use `0.95`; other recognised signatures use `1.0`.
 
+For raw images, `file_size` is the exact byte length and `virtual_size` rounds up to a whole 512-byte sector. Both are unknown if the source length is unavailable. For VHD images with the Virtual PC or legacy QEMU creator code, the cylinder, head and sector counts determine guest capacity. The probe uses the current size recorded in the footer if any count is missing or zero, or if the geometry is at its maximum (65,535 cylinders, 16 heads and 255 sectors).
+
 VMDK extent sector counts that exceed the interpreter's configured decimal-conversion limit yield an unknown virtual size rather than a partial total. If that limit is disabled, VDiskProbe uses the interpreter's default limit. Descriptor capacity is also unknown when the source is known to extend beyond the bytes read, or when a descriptor of unknown length fills the 64 KiB inspection window. After a shorter read from a source of unknown length, VDiskProbe checks for additional data before reporting capacity.
 
-Recognition can succeed on a short header without optional metadata and does not prove that the image is complete or uncorrupted. The `read_only` field describes format metadata; VDiskProbe itself only reads.
+For standalone VMDK descriptors, the probe sums the declared sectors without opening companion files. It cannot report their cluster sizes or combined disk allocation. It treats access modes case-insensitively and counts `RDONLY`, `NOACCESS` and `ZERO` extents, so capacity can differ when QEMU skips them.
+
+The probe can recognise UTF-16 descriptors and UTF-8 descriptors with a byte order mark even when `qemu-img info` reports raw. LF and CRLF separate extent lines. Other ASCII whitespace, including a lone carriage return, can separate fields within a line. The probe counts each extent once and leaves the virtual size unknown if an extent line lacks a usable sector count or type.
+
+Recognition can succeed on a short header without optional metadata and does not prove that the image is complete or uncorrupted. For built-in formats, `read_only` indicates whether QEMU treats the format as read-only. VDiskProbe itself only reads.
 
 ## Command line
 
@@ -81,9 +87,11 @@ with open("disk.qcow2", "rb") as stream:
     info = detect(stream, name="disk.qcow2")
 ```
 
-`detect` and `inspect_source` accept a reader or an existing `ByteSource`, plus an optional `registry` and `name`. `detect_path` accepts a text path, `PathLike[str]`, or HTTP/HTTPS URL; `detect_url` accepts only HTTP/HTTPS URLs. Use `io.BytesIO(payload)` for in-memory bytes.
+`detect` and `inspect_source` accept a reader or an existing `ByteSource`, plus an optional `registry` and `name`. An existing `ByteSource` keeps its own name and ignores the `name` argument. `detect_path` accepts a text path, `PathLike[str]`, or HTTP/HTTPS URL; `detect_url` accepts only HTTP/HTTPS URLs. Use `io.BytesIO(payload)` for in-memory bytes.
 
 Seekable readers retain their cursor. Caller-owned readers remain open; files and HTTP responses opened by the library are closed after use. A reader should expose stable contents during inspection. Sharing a reader between threads or modifying the source during inspection is not guaranteed to be safe.
+
+For files opened in update mode (for example, `w+b`), calling `ByteSource.get_size()` or `ByteSource.get_disk_size()` before the first read flushes pending writes. Flush errors propagate to the caller.
 
 ### Custom readers
 
@@ -106,7 +114,7 @@ info = detect(RangeReader(b"QFI\xfb\x00\x00\x00\x03"))
 assert info.format == "qcow2"
 ```
 
-Optional size sources are `size` or `length` attributes or methods, `len(reader)`, a file descriptor, or seeking to the end of the source. `ByteSource.read` rejects negative offsets and sizes and returns at most the requested bytes. Reads up to 64 KiB can reuse cached prefixes and exact ranges. A short read caches only the bytes returned; it does not establish the end of the source.
+Optional size sources are `size` or `length` attributes or methods, `len(reader)`, a file descriptor, or seeking to the end of the source. `ByteSource.read` rejects negative offsets and sizes and returns at most the requested bytes. Reads up to 64 KiB can reuse cached prefixes and exact ranges. A short read caches only the bytes returned. Once the prefix covers the known source length, the cache can also serve reads that extend past the end.
 
 Binary readers are preferred. At the adapter boundary, `bytearray` and `memoryview` objects are converted to `bytes`, `None` means an empty read, and text is encoded as Latin-1 without replacing unencodable characters. `tobytes()`/`tostring()` providers and conversion of other objects to text are also supported. Unencodable text raises an encoding error. Backend authentication, application-level retries, and SDK integration remain the caller's responsibility.
 
@@ -119,13 +127,19 @@ info = detect_url("https://example.com/disk.qcow2")
 print(info.format, info.virtual_size)
 ```
 
-URL paths must be percent-encoded where necessary. URL encoding failures raise `RemoteSourceError` without retrying.
+An invalid URL port raises `InvalidSourceError` before any request. URL paths must be percent-encoded where necessary. URL encoding failures raise `RemoteSourceError` without retrying.
 
 For explicit timeout and retry settings, construct `HttpRangeReader` from `vdiskprobe.http_source` and pass it to `detect(reader)`.
 
-HTTP requests use bounded byte ranges and identity encoding. By default, each request allows up to three retries after transient failures, for at most four attempts, with exponential backoff beginning at 0.25 seconds. Remote size discovery uses a one-byte GET before falling back to HEAD. A response that specifies a byte interval inconsistent with the request raises `RemoteSourceError`. If range metadata is absent or the total size is unknown, size discovery can still fall back to other response headers or a HEAD request.
+HTTP requests use bounded byte ranges and identity encoding. By default, each request allows up to three retries after transient failures, for at most four attempts, with exponential backoff beginning at 0.25 seconds. If the length is still unknown when needed, the reader requests one byte with GET and can fall back to HEAD. A byte interval inconsistent with the request raises `RemoteSourceError`.
 
-A server that ignores ranges can still support a header match at offset zero. A refused range lets detection continue to later signatures; unavailable optional metadata remains unknown. If no signature matches, the refused range raises `RangeNotSupportedError` (a `RemoteSourceError` subclass in `vdiskprobe.errors`) rather than producing a raw result. Other transport failures propagate immediately. VDiskProbe never downloads the full image to simulate random access. Footer-based detection also depends on discovering source length.
+A short read triggers a retry only if the response also falls short of its declared `Content-Length`. If the initial size probe is inconclusive, a later range response can still supply the image length for footer detection. The `HttpRangeReader.known_size` property returns the length learned so far, or `None` if it is unknown, without sending a request.
+
+For a `206` response, `Content-Length` must fit within the requested range and the known image length, even if `Content-Range` is missing. If `Content-Range` specifies a byte interval, any `Content-Length` must match the number of bytes in that interval. The reader raises `RemoteSourceError` for conflicting lengths, bytes beyond the reported range or known image length, or an unsatisfied range (`bytes */N`) in a `206` response.
+
+When a `416` response omits the total length, the reader treats the requested offset as an upper bound on the image length. The reader raises `RemoteSourceError` if another response shows that the requested starting byte exists, regardless of which response arrived first. Keep the image stable during inspection because a replacement of the same length can go undetected.
+
+A server that ignores ranges can still support a header match at offset zero. A refused range lets detection continue to later signatures; unavailable optional metadata remains unknown. If no signature matches, the refused range raises `RangeNotSupportedError` (a `RemoteSourceError` subclass in `vdiskprobe.errors`) rather than producing a raw result. Other transport failures propagate once any applicable retries are exhausted. VDiskProbe does not emulate random access by downloading an entire image. Footer-based detection also depends on discovering source length.
 
 TLS certificate and hostname verification stay enabled. Trust-store discovery checks `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and `SSL_CERT_DIR`, then Python/OpenSSL defaults and common system paths. Redirects and proxy settings from the environment follow the standard library's behaviour.
 
@@ -151,7 +165,7 @@ info = detect(BytesIO(b"EXMP"), registry=registry)
 assert info.format == "example"
 ```
 
-Lower priorities run first; equal priorities retain registration order. The first match wins. Keep raw as the final fallback when creating a registry yourself; if no detector matches, the registry raises `RuntimeError`. Source failures propagate rather than becoming a raw result; refused HTTP ranges follow the bounded detection behaviour described above.
+Detectors run in ascending order of numeric priority. Ties follow registration order. The first match wins. Only `registry=None` selects the default registry. A custom registry raises `RuntimeError` if no detector matches, so include raw last if you need a fallback. Source failures propagate rather than becoming a raw result; refused HTTP ranges follow the bounded detection behaviour described above.
 
 `InvalidSourceError` and `RemoteSourceError` inherit from `VDiskProbeError`. Local I/O failures can raise `OSError`.
 

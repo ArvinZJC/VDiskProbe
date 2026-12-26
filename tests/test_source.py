@@ -4,11 +4,13 @@
 """Reader dispatch, conversion, caching and resource contracts."""
 
 import io
+import os
 from types import SimpleNamespace
 
 import pytest
 
 from tests._helpers import CountingReader, ValueReader
+from vdiskprobe import detect
 from vdiskprobe.errors import InvalidSourceError
 from vdiskprobe.source import ByteSource
 
@@ -27,9 +29,11 @@ def test_provider_conversion_and_textual_fallback():
             return "fallback"
 
     for method in ("tobytes", "tostring"):
-        for payload in (b"abc", "abc"):
+        for payload in (b"abc", "abc", bytearray(b"abc"), memoryview(b"abc")):
             value = SimpleNamespace(**{method: lambda: payload})
-            assert ByteSource(ValueReader(value)).read(0, 3) == b"abc"
+            result = ByteSource(ValueReader(value)).read(0, 3)
+            assert isinstance(result, bytes)
+            assert result == b"abc"
     assert ByteSource(ValueReader(Fallback())).read(0, 8) == b"fallback"
     with pytest.raises(UnicodeEncodeError):
         ByteSource(ValueReader("\u20ac")).read(0, 1)
@@ -92,6 +96,16 @@ def test_cache_prefix_growth_and_failure():
     assert len(reader.requests) == 3
 
 
+def test_cached_complete_source():
+    reader = CountingReader(b"abc")
+    source = ByteSource(reader)
+    assert source.read(0, 8) == b"abc"
+    assert source.get_size() == 3
+    assert source.read(0, 1024) == b"abc"
+    assert source.read(2, 512) == b"c"
+    assert reader.requests == [(0, 8)]
+
+
 def test_short_exact_and_large_read_cache():
     reader = CountingReader(b"abc")
     source = ByteSource(reader)
@@ -151,10 +165,52 @@ def test_size_fallbacks_and_unknown_cache():
 
 
 def test_disk_allocation_and_logical_size(monkeypatch):
-    reader = SimpleNamespace(read=lambda o, s: b"", fileno=lambda: 12)
+    calls = []
+    reader = SimpleNamespace(read=lambda o, s: b"", fileno=lambda: calls.append(12) or 12)
     monkeypatch.setattr("vdiskprobe.source.os.fstat", lambda fd: SimpleNamespace(st_blocks=8, st_size=9000))
     source = ByteSource(reader)
     assert source.get_size() == 9000
     assert source.get_disk_size() == 4096
+    assert calls == [12]
     monkeypatch.setattr("vdiskprobe.source.os.fstat", lambda fd: SimpleNamespace(st_size=9000))
     assert ByteSource(reader).get_disk_size() == 9000
+
+
+@pytest.mark.parametrize("allocation_first", [False, True])
+def test_pending_writes_visible_before_first_read(tmp_path, allocation_first):
+    """An early metadata lookup must not make the prefix cache appear complete."""
+    with (tmp_path / "disk").open("w+b") as stream:
+        stream.write(b"QFI\xfb\x00\x00\x00\x03")
+        source = ByteSource(stream)
+        if allocation_first:
+            source.get_disk_size()
+        assert source.get_size() == 8
+        assert source.read(16, 1) == b""
+        info = detect(source)
+        assert (info.format, info.file_size) == ("qcow2", 8)
+        stat = os.fstat(stream.fileno())
+        assert info.disk_size == (stat.st_blocks * 512 if hasattr(stat, "st_blocks") else 8)
+        assert stream.tell() == 8
+
+
+def test_failed_flush_does_not_cache_stale_sizes(tmp_path):
+    with (tmp_path / "disk").open("w+b") as stream:
+        stream.write(b"data")
+
+        def fail():
+            raise OSError("flush failed")
+
+        reader = SimpleNamespace(mode=stream.mode, fileno=stream.fileno, read=stream.read, flush=fail)
+        source = ByteSource(reader)
+        with pytest.raises(OSError, match="flush failed"):
+            source.get_disk_size()
+        reader.flush = stream.flush
+        assert source.get_size() == 4
+
+
+def test_file_metadata_without_flush_method(tmp_path):
+    path = tmp_path / "disk"
+    path.write_bytes(b"data")
+    with path.open("r+b") as stream:
+        reader = SimpleNamespace(mode=stream.mode, fileno=stream.fileno, read=stream.read)
+        assert ByteSource(reader).get_size() == 4

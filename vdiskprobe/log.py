@@ -82,7 +82,7 @@ def configure_logging(
         logger.propagate = False
         active_handler = None
         for handler in logger.handlers:
-            if getattr(handler, "_vdiskprobe_handler", False):
+            if isinstance(handler, logging.StreamHandler) and getattr(handler, "_vdiskprobe_handler", False):
                 active_handler = handler
                 break
         if active_handler is None:

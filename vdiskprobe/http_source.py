@@ -40,9 +40,13 @@ def is_http_url(value: Any) -> bool:
         return False
     try:
         parsed = urllib.parse.urlparse(value)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            return False
+        # Python validates an explicit port only when this property is read.
+        _ = parsed.port
     except ValueError as exc:
         raise InvalidSourceError("invalid source URL: {0}".format(exc)) from exc
-    return (parsed.scheme or "").lower() in ("http", "https") and bool(parsed.netloc)
+    return True
 
 
 class HttpRangeReader:
@@ -75,69 +79,90 @@ class HttpRangeReader:
         self.timeout = self.DEFAULT_TIMEOUT if timeout is None else float(timeout)
         self.max_retries = retries
         self.retry_backoff = self.DEFAULT_RETRY_BACKOFF if retry_backoff is None else float(retry_backoff)
-        self._opener = opener or _build_default_opener()
-        self._sleep = sleep_func or time.sleep
+        self._opener = _build_default_opener() if opener is None else opener
+        self._sleep = time.sleep if sleep_func is None else sleep_func
         self._size = _UNKNOWN_SIZE
+        self._minimum_size = 0
+        self._unsatisfied_offset: int | None = None
 
     def read(self, offset: int, size: int) -> bytes:
         """Read up to ``size`` bytes from ``offset``."""
         if size <= 0:
             return b""
-        start = int(offset)
-        length = int(size)
+        return self._read_range(int(offset), int(size)) or b""
+
+    def _read_range(self, start: int, length: int) -> bytes | None:
+        """Return the bounded response body or None for an unsatisfied range."""
         end = start + int(length) - 1
         status, headers, data = self._request(
             "GET", headers={"Range": "bytes={0}-{1}".format(start, end)}, read_size=length, allow_statuses=(416,)
         )
+        content_range = _header_value(headers, "Content-Range")
         if status == 206:
-            _validate_content_range(headers, start, length)
-        total_size = _content_range_total(_header_value(headers, "Content-Range"))
-        if status == 416 and total_size is not None and start < total_size:
-            raise RemoteSourceError("HTTP 416 contradicts the requested byte range")
-        if total_size is not None:
-            self._size = total_size
-        if status == 416:
-            return b""
-        if status == 206:
+            if isinstance(self._size, int):
+                length = min(length, self._size - start)
+            elif self._unsatisfied_offset is not None:
+                length = min(length, self._unsatisfied_offset - start)
+            declared = _parse_non_negative_int(_header_value(headers, "Content-Length"))
+            total_size = _validate_content_range(content_range, start, length, len(data), declared)
+            self._record_size(total_size, start + len(data) if data else 0)
             return data
+
+        total_size = _content_range_total(content_range)
+        if status == 416:
+            known_size = self._size if total_size is None else total_size
+            if start < self._minimum_size or (isinstance(known_size, int) and start < known_size):
+                raise RemoteSourceError("HTTP 416 contradicts the requested byte range")
+            self._record_size(total_size)
+            # Without a total, the requested offset still gives an upper bound on the image length.
+            if total_size is None and (self._unsatisfied_offset is None or start < self._unsatisfied_offset):
+                self._unsatisfied_offset = start
+            return None
+
         if status == 200:
             content_length = _parse_non_negative_int(_header_value(headers, "Content-Length"))
-            if offset != 0:
-                raise RangeNotSupportedError("HTTP server did not honour a byte-range request for {0}".format(self.url))
+            if content_length is None and len(data) < length:
+                content_length = len(data)
             if content_length is not None:
-                self._size = content_length
-            elif len(data) < length:
-                self._size = int(len(data))
+                if total_size is not None and total_size != content_length:
+                    raise RemoteSourceError("conflicting HTTP image lengths")
+                total_size = content_length
+            # A changed length is a source failure even when the server ignored Range.
+            self._record_size(total_size, len(data))
+            if start != 0:
+                raise RangeNotSupportedError("HTTP server did not honour a byte-range request for {0}".format(self.url))
             return data
+
         raise RemoteSourceError("unexpected HTTP status {0} for {1}".format(status, self.url))
+
+    def _record_size(self, size: int | None, end: int = 0) -> None:
+        """Validate the total against all received bytes before updating either bound."""
+        limit = self._unsatisfied_offset
+        if limit is not None and (end > limit or (size is not None and size > limit)):
+            raise RemoteSourceError("HTTP response contradicts an earlier HTTP 416")
+        minimum = max(self._minimum_size, end)
+        total = self._size if size is None else size
+        if self._size not in (_UNKNOWN_SIZE, None, total) or (isinstance(total, int) and total < minimum):
+            raise RemoteSourceError("HTTP image length changed during inspection")
+        self._minimum_size = minimum
+        self._size = total
+
+    @property
+    def known_size(self) -> int | None:
+        """Return the length learned from previous responses without making a request."""
+        return self._size if isinstance(self._size, int) else None
 
     def size(self) -> int | None:
         """Return the total content length when it can be discovered."""
         if self._size is _UNKNOWN_SIZE:
-            self._size = self._discover_size()
+            data = self._read_range(0, 1)
+            if self._size is _UNKNOWN_SIZE and data is not None:
+                status, headers, _ = self._request("HEAD", read_size=0, allow_statuses=(403, 405, 501))
+                if status == 200:
+                    self._record_size(_parse_non_negative_int(_header_value(headers, "Content-Length")))
+            if self._size is _UNKNOWN_SIZE:
+                self._size = None
         return self._size
-
-    def _discover_size(self) -> int | None:
-        """Discover the remote object size without downloading the body."""
-        status, headers, data = self._request("GET", headers={"Range": "bytes=0-0"}, read_size=1, allow_statuses=(416,))
-        if status == 206:
-            _validate_content_range(headers, 0, 1)
-        total_size = _content_range_total(_header_value(headers, "Content-Range"))
-        if status == 416 and total_size is not None and total_size > 0:
-            raise RemoteSourceError("HTTP 416 contradicts the size-discovery byte range")
-        if total_size is not None:
-            return total_size
-        if status == 416:
-            return total_size
-        content_length = _parse_non_negative_int(_header_value(headers, "Content-Length"))
-        if status == 200 and content_length is not None:
-            return content_length
-        if status == 200 and (not data):
-            return 0
-        head_status, head_headers, _ = self._request("HEAD", read_size=0, allow_statuses=(403, 405, 501))
-        if head_status == 200:
-            return _parse_non_negative_int(_header_value(head_headers, "Content-Length"))
-        return None
 
     def _request(
         self,
@@ -156,26 +181,28 @@ class HttpRangeReader:
                 except urllib.error.HTTPError as exc:
                     if exc.code not in allow_statuses:
                         raise
-                    # Consume allowed error responses within the transport retry boundary.
-                    response = exc
+                    # Treat this error as a response without retaining the request frame through its traceback.
+                    response = exc.with_traceback(None)
                 try:
-                    status = response.getcode() or 200
-                    response_headers = response.info()
+                    status, response_headers = _response_metadata(response)
                     data = response.read() if read_size is None else response.read(read_size)
                 finally:
                     response.close()
+                # A bounded read can return early without raising IncompleteRead.
+                if status in (200, 206) and read_size is not None and len(data) < read_size:
+                    declared = _parse_non_negative_int(_header_value(response_headers, "Content-Length"))
+                    if declared is not None and len(data) < declared:
+                        raise OSError("incomplete HTTP response body")
                 if status in self.RETRYABLE_STATUS_CODES and attempt + 1 < attempts:
                     self._retry(attempt, "status={0}".format(status))
                     continue
                 return status, response_headers, data
             except urllib.error.HTTPError as exc:
-                try:
-                    if exc.code in self.RETRYABLE_STATUS_CODES and attempt + 1 < attempts:
-                        self._retry(attempt, "status={0}".format(exc.code))
-                        continue
-                    raise RemoteSourceError("unable to read {0}: HTTP {1}".format(self.url, exc.code))
-                finally:
-                    exc.close()
+                exc.close()
+                if exc.code in self.RETRYABLE_STATUS_CODES and attempt + 1 < attempts:
+                    self._retry(attempt, "status={0}".format(exc.code))
+                    continue
+                raise RemoteSourceError("unable to read {0}: HTTP {1}".format(self.url, exc.code))
             except UnicodeError as exc:
                 raise RemoteSourceError("unable to encode request URL: {0}".format(exc)) from exc
             except (
@@ -204,19 +231,38 @@ class HttpRangeReader:
             self._sleep(delay)
 
 
-def _validate_content_range(headers: Any, offset: int, size: int) -> None:
-    """Reject a supplied byte interval that contradicts the requested range."""
-    value = _header_value(headers, "Content-Range")
+def _response_metadata(response: Any) -> tuple[int, Any]:
+    """Use modern HTTP attributes, retaining method-only custom openers."""
+    if hasattr(response, "status") and hasattr(response, "headers"):
+        return response.status or 200, response.headers
+    return response.getcode() or 200, response.info()
+
+
+def _validate_content_range(value: Any, offset: int, size: int, received: int, declared: int | None) -> int | None:
+    """Validate the partial response and return its total image length, if known."""
+    # A bounded read can hide an oversized body when Content-Range is missing.
+    if declared is not None and declared > size:
+        raise RemoteSourceError("HTTP Content-Length exceeds the allowed Content-Range")
     match = re.fullmatch(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", str(value).strip(), re.IGNORECASE)
     if match is None:
-        return
+        if re.match(r"bytes\s+\*/", str(value).strip(), re.IGNORECASE):
+            raise RemoteSourceError("HTTP 206 has an unsatisfied Content-Range")
+        return _content_range_total(value)
     try:
         start, end = int(match[1]), int(match[2])
         total = None if match[3] == "*" else int(match[3])
     except ValueError as exc:
         raise RemoteSourceError("unusable HTTP Content-Range integer") from exc
-    if start != offset or end < start or end >= offset + size or (total is not None and end >= total):
+    if (
+        start != offset
+        or end < start
+        or received > end - start + 1
+        or (declared is not None and declared != end - start + 1)
+        or end >= offset + size
+        or (total is not None and end >= total)
+    ):
         raise RemoteSourceError("HTTP Content-Range contradicts the requested byte range")
+    return total
 
 
 def _header_value(headers: Any, name: str) -> Any:
@@ -252,9 +298,7 @@ def _content_range_total(value: Any) -> int | None:
     content_range = str(value)
     if "/" not in content_range:
         return None
-    total_text = content_range.rsplit("/", 1)[1].strip()
-    if total_text == "*":
-        return None
+    total_text = content_range.rsplit("/", 1)[1]
     return _parse_non_negative_int(total_text)
 
 

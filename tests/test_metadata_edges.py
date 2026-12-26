@@ -86,9 +86,9 @@ def test_bochs_v1_and_unknown_version():
     struct.pack_into("<I", header, 64, 65536)
     struct.pack_into("<I", header, 80, 4096)
     struct.pack_into("<Q", header, 84, 1048576)
-    assert helpers.bochs_header_sizes(header) == (1048576, 4096)
+    assert helpers.bochs_header_sizes(bytes(header)) == (1048576, 4096)
     struct.pack_into("<I", header, 64, 7)
-    assert helpers.bochs_header_sizes(header) == (None, 4096)
+    assert helpers.bochs_header_sizes(bytes(header)) == (None, 4096)
 
 
 def vhdx_reader(
@@ -290,3 +290,12 @@ def test_short_descriptor_without_source_length_retains_capacity():
     info = detect(SimpleNamespace(read=lambda o, s: payload[o : o + s]))
     assert info.format == "vmdk"
     assert info.virtual_size == 1024
+
+
+@pytest.mark.parametrize("length,offset", [(128, 0), (128, 32), (128, 63), (63, 0), (31, 0)])
+def test_vhdx_metadata_table_boundaries(length, offset):
+    """An item must lie beyond the table and inside the metadata region."""
+    guid = uuid.UUID("2FA54224-CD1B-4876-B211-5DBED83BF4B8").bytes_le
+    entry = guid + struct.pack("<IIII", offset, 8, 0, 0)
+    source = vhdx_reader(region_length=length, entries=entry)
+    assert helpers.vhdx_metadata_sizes(source) == (None, None)
