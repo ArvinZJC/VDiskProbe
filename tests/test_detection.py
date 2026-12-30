@@ -8,7 +8,9 @@ import struct
 import unittest
 import uuid
 from vdiskprobe import ByteSource, detect
-from vdiskprobe.detectors import build_default_registry
+from vdiskprobe.detectors import DetectorRegistry, FormatDetector, build_default_registry
+from vdiskprobe.detectors.formats import DmgDetector, QcowV1Detector, VdiDetector, VmdkDetector
+from vdiskprobe.errors import RangeNotSupportedError
 from tests._helpers import to_bytes
 
 
@@ -42,6 +44,39 @@ class RandomAccessReader:
         return len(self._data)
 
 
+class ShortReadReader:
+    """Return just one byte when a request exceeds a configurable threshold."""
+
+    def __init__(self, data: bytes, limit: int, known_size: bool = True) -> None:
+        self.data = data
+        self.limit = limit
+        self.size = len(data) if known_size else None
+
+    def read(self, offset: int, size: int) -> bytes:
+        count = 1 if size > self.limit else size
+        return self.data[offset : offset + count]
+
+
+class LateHeaderReader:
+    """Return a full prefix at the chosen width and configurable short prefixes otherwise."""
+
+    def __init__(self, data: bytes, width: int | None) -> None:
+        self.data = data
+        self.size: int | None = len(data)
+        self.width = width
+        self.short_reads: dict[int, int] = {}
+        self.refused: int | None = None
+        self.requests: list[tuple[int, int]] = []
+
+    def read(self, offset: int, size: int) -> bytes:
+        self.requests.append((offset, size))
+        if offset or size == self.refused:
+            raise RangeNotSupportedError("range refused")
+        if self.width is None or size == self.width:
+            return self.data[:size]
+        return self.data[: self.short_reads.get(size, 1)]
+
+
 class DetectionTests(unittest.TestCase):
     """Test cases for format detection."""
 
@@ -56,6 +91,349 @@ class DetectionTests(unittest.TestCase):
         source = ByteSource(handle, name="memory")
         self.assertEqual(b"abcd", source.read(0, 4))
         self.assertEqual(3, handle.tell())
+
+    def test_detection_respects_read_overrides(self):
+        """A cached input may differ from the bytes exposed by an adapter."""
+
+        class TranslatingSource(ByteSource):
+            def read(self, offset, size):
+                return super().read(offset, size).replace(b"TEST", b"QFI\xfb")
+
+        source = TranslatingSource(io.BytesIO(b"TEST" + struct.pack(">I", 3) + b"\0" * 24))
+        self.assertEqual("qcow2", detect(source).format)
+        self.assertEqual(b"QFI\xfb", source.read_signature(4))
+        self.assertEqual("qcow2", detect(source).format)
+
+    def test_vdi_respects_signature_overrides(self):
+        """The 72-byte retry can return a signature supplied by an adapter."""
+
+        class DecodedSignature(ByteSource):
+            def read_signature(self, size: int) -> bytes:
+                if size == 72:
+                    return bytes(64) + struct.pack("<IHH", 0xBEDA107F, 1, 1)
+                return super().read_signature(size)
+
+        source = DecodedSignature(ShortReadReader(bytes(1024), 33, known_size=False))
+        self.assertEqual("vdi", detect(source).format)
+
+    def test_detection_respects_footer_probe_overrides(self):
+        """Even a fully cached image must go through the adapter's footer probe."""
+
+        class TranslatedFooter(ByteSource):
+            def read_probe(self, offset, size, cached_only=False):
+                data = super().read_probe(offset, size, cached_only)
+                return data.replace(b"MASK", b"koly") if offset else data
+
+        payload = bytes(1536) + b"MASK".ljust(512, b"\0")
+        source = TranslatedFooter(io.BytesIO(payload))
+        self.assertEqual("dmg", detect(source).format)
+        self.assertEqual("dmg", detect(source).format)
+
+    def test_signature_read_uses_the_available_length(self):
+        """A signature probe does not need a separate length request."""
+        source = ByteSource(ShortReadReader(b"QED\0", 4))
+        self.assertEqual(b"", source.read_signature(0))
+        with self.assertRaises(ValueError):
+            source.read_signature(-1)
+        self.assertEqual(b"Q", source.read_signature(8))
+        self.assertEqual(4, source.get_size())
+        self.assertEqual(b"", source.read_signature(8))
+        self.assertEqual(b"QED\0", source.read_signature(4))
+
+    def test_probe_cache_is_bounded(self):
+        """Only cacheable probes can use a longer prefix, including cache-only probes."""
+        reader = ShortReadReader(b"abcdefgh", 6)
+        source = ByteSource(reader)
+        self.assertEqual(b"abcdef", source.read(0, 6))
+        self.assertEqual(b"bcdef", source.read_probe(1, 65536, cached_only=True))
+        self.assertIsNone(source.read_cached(1, 65536))
+        self.assertEqual(b"", source.read_probe(1, 65537, cached_only=True))
+        self.assertEqual(b"b", source.read_probe(1, 65537))
+        self.assertEqual(b"bcdef", source.read_probe(1, 65536))
+        self.assertEqual(b"b", source.read_cached(1, 65536))
+        for offset, size in ((-1, 1), (0, -1)):
+            for cached_only in (False, True):
+                with self.assertRaises(ValueError):
+                    source.read_probe(offset, size, cached_only=cached_only)
+
+    def test_partial_dynamic_header_preserves_subformat(self):
+        """The cookie identifies a dynamic image even when the block size is missing."""
+        prefix = b"conectix".ljust(512, b"\0") + b"cxsparse"
+        reader = ShortReadReader(prefix.ljust(2048, b"\0"), len(prefix))
+        source = ByteSource(reader)
+        self.assertEqual(prefix, source.read(0, len(prefix)))
+        reader.limit = 1
+        self.assertEqual(b"c", source.read(512, 36))
+        info = detect(source)
+        self.assertEqual("vpc", info.format)
+        self.assertEqual("dynamic", info.details["subformat"])
+        self.assertIsNone(info.cluster_size)
+
+    def test_vhd_cookie_takes_precedence_over_a_zero_size_hint(self):
+        """A size hint cannot invalidate an eight-byte signature already read."""
+        reader = ShortReadReader(b"conectix", 512)
+        reader.size = 0
+        self.assertEqual("vpc", detect(reader).format)
+
+    def test_vhd_cookie_must_fit_the_known_length(self):
+        """Skip a nine-byte cookie probe when even the complete image is shorter."""
+
+        class LimitedReader(ShortReadReader):
+            def read(self, offset: int, size: int) -> bytes:
+                if size == 9:
+                    raise IOError("unexpected nine-byte probe")
+                return super().read(offset, size)
+
+        for length in (2, 7, 8):
+            for limit in (1, 512):
+                self.assertEqual("raw", detect(LimitedReader(b"connectix"[:length], limit)).format)
+        for signature in (b"conectix", b"connectix"):
+            self.assertEqual("vpc", detect(ShortReadReader(signature, len(signature))).format)
+
+    def test_shorter_reads_preserve_signatures_in_the_prefix(self):
+        """A wider probe may return less than a successful earlier read."""
+        for signature, expected in (
+            (b"QFI\xfb\0\0\0\1", "qcow"),
+            (b"QFI\xfb\0\0\0\3", "qcow2"),
+            (b"KDMV", "vmdk"),
+            (b"\0" * 64 + struct.pack("<IHH", 0xBEDA107F, 1, 1), "vdi"),
+            (b"conectix", "vpc"),
+            (b"LUKS\xba\xbe", "luks"),
+            (b"Bochs Virtual HD Image", "bochs"),
+            (b"WithoutFreeSpace", "parallels"),
+            (b"#!/bin/sh\n#V2.0 Format\nmodprobe cloop ", "cloop"),
+        ):
+            reader = ShortReadReader(signature.ljust(2048, b"\0"), len(signature))
+            source = ByteSource(reader)
+            self.assertEqual(signature, source.read(0, len(signature)))
+            self.assertEqual(expected, detect(source).format)
+            self.assertEqual(signature[:1], source.read(0, 1024))
+            self.assertEqual(expected, detect(source).format)
+
+    def test_short_footer_read_uses_bytes_at_the_correct_offset(self):
+        """A cached footer signature need not cover the entire sector."""
+        for signature, expected in ((b"conectix", "vpc"), (b"koly", "dmg")):
+            prefix = b"\0" * 17 + signature
+            reader = ShortReadReader(prefix.ljust(17 + 512, b"\0"), len(prefix))
+            source = ByteSource(reader)
+            self.assertEqual(prefix, source.read(0, len(prefix)))
+            self.assertEqual(signature[:1], source.read(17, 512))
+            self.assertEqual(expected, detect(source).format)
+            self.assertEqual(signature[:1], source.read_cached(17, 512))
+
+    def test_late_signature_wins_on_first_inspection(self) -> None:
+        """Short reads can hide a higher-priority header until a wider probe."""
+        for signature, expected in (
+            (b"QFI\xfb\0\0\0\1", "qcow"),
+            (b"QFI\xfb\0\0\0\3", "qcow2"),
+            (b"QED\0", "qed"),
+            (b"KDMV", "vmdk"),
+        ):
+            # Both signatures are present when the VDI probe fills the cache.
+            payload = signature.ljust(64, b"\0") + struct.pack("<IHH", 0xBEDA107F, 1, 1)
+            reader = LateHeaderReader(payload.ljust(4096, b"\0"), 4096)
+            source = ByteSource(reader)
+            first = detect(source)
+            self.assertEqual(expected, first.format)
+            requests = list(reader.requests)
+            self.assertEqual(first.to_dict(), detect(source).to_dict())
+            self.assertEqual(requests, reader.requests)
+
+    def test_recheck_completes_current_vdi_probe(self) -> None:
+        """The VMDK recheck can supply a VDI signature or its missing size fields."""
+        header = b"\0#\0 ".ljust(64, b"\0") + struct.pack("<IHH", 0xBEDA107F, 1, 1)
+        header = header.ljust(368, b"\0") + struct.pack("<QI", 8388608, 1048576)
+        for count, refused in ((2, None), (2, 72), (72, None)):
+            reader = LateHeaderReader(header.ljust(1024, b"\0"), 65536)
+            reader.short_reads[1024] = count
+            reader.refused = refused
+            source = ByteSource(reader)
+            info = detect(source)
+            self.assertEqual(("vdi", 8388608, 1048576), (info.format, info.virtual_size, info.cluster_size))
+            requests = list(reader.requests)
+            self.assertEqual(1, requests.count((0, 65536)))
+            self.assertEqual(int(count < 72), requests.count((0, 72)))
+            self.assertEqual(info.to_dict(), detect(source).to_dict())
+            self.assertEqual(requests, reader.requests)
+
+    def test_recheck_respects_registry_order(self) -> None:
+        """A match found on a recheck can also reveal a higher-priority signature."""
+        visits = []
+
+        class Probe(FormatDetector):
+            def detect(self, source: ByteSource) -> None:
+                visits.append(source.read(0, 128))
+                return None
+
+        vdi = VdiDetector()
+        vdi.priority = 25
+        registry = DetectorRegistry([vdi, VmdkDetector(), Probe()])
+        heading = "# Disk DescriptorFile\n".encode("utf-16-be")
+        payload = heading.ljust(64, b"\0") + struct.pack("<IHH", 0xBEDA107F, 1, 1)
+        reader = LateHeaderReader(payload.ljust(1024, b"\0"), 65536)
+        reader.short_reads[128] = 2
+        adapter = ByteSource(reader)
+        self.assertEqual("vdi", registry.detect(adapter).format)
+        self.assertEqual([payload[:2]], visits)
+        self.assertEqual("vdi", registry.detect(adapter).format)
+        self.assertEqual([payload[:2]], visits)
+
+        unknown = LateHeaderReader(b"\0#\0 ".ljust(256, b"\0"), 65536)
+        unknown.short_reads[128] = 2
+        with self.assertRaises(RuntimeError):
+            registry.detect(ByteSource(unknown))
+        self.assertEqual([payload[:2], unknown.data[:2]], visits)
+
+    def test_recheck_uses_four_byte_qed_signature(self) -> None:
+        """A short eight-byte read must not hide a later four-byte signature."""
+        header = b"QED\0" + struct.pack("<I40xQ", 4096, 8388608)
+        reader = LateHeaderReader(header.ljust(1024, b"\0"), 56)
+        reader.short_reads[28] = 4
+        info = detect(reader)
+        self.assertEqual(("qed", 8388608, 4096), (info.format, info.virtual_size, info.cluster_size))
+        self.assertEqual((0, 56), reader.requests[-1])
+
+    def test_recheck_keeps_completed_descriptor_match(self) -> None:
+        """Rechecking earlier detectors must not retry a refused descriptor end probe."""
+        payload = "# Disk DescriptorFile\nRW 31 ZERO\n".encode("utf-16-be")
+        reader = LateHeaderReader(payload, 65536)
+        reader.short_reads[1024] = 2
+        reader.size = None
+        info = detect(reader)
+        self.assertEqual("vmdk", info.format)
+        self.assertIsNone(info.virtual_size)
+        self.assertEqual(1, reader.requests.count((len(payload), 1)))
+
+    def test_late_signature_before_fallback(self) -> None:
+        """A later prefix can resolve a previous miss or a refused footer."""
+        for signature, expected, count in (
+            (b"\0" * 64 + struct.pack("<IHH", 0xBEDA107F, 1, 1), "vdi", 512),
+            (b"conectix".ljust(16, b"\0") + b"\xff" * 8, "vpc", 108),
+            (b"vhdxfile", "vhdx", 108),
+            (b"LUKS\xba\xbe", "luks", 64),
+            (b"Bochs Virtual HD Image", "bochs", 64),
+            (b"WithoutFreeSpace", "parallels", 83),
+        ):
+            reader = LateHeaderReader(signature.ljust(4096, b"\0"), count)
+            source = ByteSource(reader)
+            self.assertEqual(expected, detect(source).format)
+            self.assertEqual(expected, detect(source).format)
+
+    def test_late_signature_inside_refused_vhd_footer(self) -> None:
+        """A later prefix can cover the cookie without filling the final sector."""
+        for cookie in (b"conectix", b"connectix"):
+            footer = (cookie.ljust(16, b"\0") + b"\xff" * 8).ljust(48, b"\0") + struct.pack(">Q", 8192)
+            reader = LateHeaderReader(b"." * 48 + footer.ljust(512, b"\0"), 108)
+            source = ByteSource(reader)
+            info = detect(source)
+            self.assertEqual(("vpc", "fixed", 8192), (info.format, info.details["subformat"], info.virtual_size))
+            self.assertEqual(1, reader.requests.count((48, 512)))
+            self.assertEqual(info.to_dict(), detect(source).to_dict())
+
+    def test_late_signature_inside_refused_dmg_trailer(self) -> None:
+        """The final or preceding sector can become recognisable after a range refusal."""
+
+        class Probe(FormatDetector):
+            priority = 120
+
+            def detect(self, source: ByteSource) -> None:
+                source.read(0, 128)
+
+        registry = DetectorRegistry([DmgDetector(), Probe()])
+        for distance in (512, 1024):
+            reader = LateHeaderReader(b"." * 96 + b"koly".ljust(distance, b"\0"), 128)
+            info = detect(reader, registry=registry)
+            self.assertEqual(("dmg", 96), (info.format, info.details["trailer_offset"]))
+            self.assertEqual([(len(reader.data) - 512, 512), (0, 128)], reader.requests)
+
+    def test_late_signature_with_custom_detectors(self) -> None:
+        """Only earlier built-ins can be reconsidered, even without a raw fallback."""
+        visits = []
+
+        class Probe(FormatDetector):
+            priority = 20
+
+            def detect(self, source: ByteSource) -> None:
+                visits.append(source.read(0, 128))
+                return None
+
+        class FirstProbe(QcowV1Detector):
+            priority = 5
+
+            def detect(self, source: ByteSource) -> None:
+                visits.append(b"before")
+                return None
+
+        registry = DetectorRegistry([FirstProbe(), QcowV1Detector(), Probe()])
+        payload = (b"QFI\xfb\0\0\0\1" + b"\0" * 16 + struct.pack(">QB", 8192, 12)).ljust(128, b"\0")
+        info = registry.detect(ByteSource(LateHeaderReader(payload, 128)))
+        self.assertEqual(("qcow", 8192, 4096), (info.format, info.virtual_size, info.cluster_size))
+        self.assertEqual([b"before", payload], visits)
+
+        unknown = b"x" * 128
+        with self.assertRaises(RuntimeError):
+            registry.detect(ByteSource(LateHeaderReader(unknown, 128)))
+        self.assertEqual([b"before", payload, b"before", unknown], visits)
+
+    def test_late_signature_keeps_unrelated_refusals_deferred(self) -> None:
+        """A recheck must not repeat a refused read or hide a later match."""
+        for signature, width, refused, expected in (
+            (b"KDMV", 28, 32, "vmdk"),
+            (b"LUKS\xba\xbe", 108, 512, "luks"),
+        ):
+            reader = LateHeaderReader(signature.ljust(4096, b"\0"), width)
+            reader.refused = refused
+            self.assertEqual(expected, detect(reader).format)
+            self.assertEqual(1, reader.requests.count((0, refused)))
+
+    def test_late_signature_after_a_refused_first_read(self) -> None:
+        """A full response can satisfy the first probe even after a refusal."""
+
+        reader = LateHeaderReader(b"QFI\xfb\0\0\0\1".ljust(4096, b"\0"), None)
+        reader.refused = 33
+        self.assertEqual("qcow", detect(reader).format)
+        self.assertEqual(1, reader.requests.count((0, 33)))
+
+    def test_late_signature_defers_new_range_error(self) -> None:
+        """A refused range during recovery still prevents a raw result."""
+        reader = LateHeaderReader(b"QED\0".ljust(128, b"\0"), 28)
+        reader.refused = 56
+        with self.assertRaises(RangeNotSupportedError):
+            detect(reader)
+        self.assertEqual(1, reader.requests.count((0, 56)))
+
+    def test_late_signature_needs_metadata_after_refusal(self) -> None:
+        """A recovered signature can still require a separate size probe."""
+        reader = LateHeaderReader(b"QED\0".ljust(128, b"\0"), 28)
+        reader.refused = 4
+        self.assertEqual("qed", detect(reader).format)
+        self.assertEqual(1, reader.requests.count((0, 4)))
+        self.assertEqual(1, reader.requests.count((0, 56)))
+
+    def test_late_signature_prevents_unrelated_reads(self) -> None:
+        """A completed header probe can rule out further detector calls."""
+
+        class NoTailReader(LateHeaderReader):
+            def read(self, offset: int, size: int) -> bytes:
+                if offset:
+                    raise IOError("unexpected tail read")
+                return super().read(offset, size)
+
+        payload = b"QFI\xfb\0\0\0\3".ljust(131072, b"\0")
+        for width in (28, 72, 1024):
+            reader = NoTailReader(payload, width)
+            self.assertEqual("qcow2", detect(reader).format)
+            self.assertEqual((0, width), reader.requests[-1])
+
+    def test_late_signature_preserves_read_overrides(self) -> None:
+        """Cached bytes can differ from the header exposed by a source subclass."""
+
+        class Translated(ByteSource):
+            def read(self, offset: int, size: int) -> bytes:
+                return super().read(offset, size).replace(b"MASK", b"KDMV")
+
+        payload = b"MASK".ljust(4096, b"\0")
+        self.assertEqual("vmdk", detect(Translated(LateHeaderReader(payload, 4096))).format)
 
     def test_qcow_v1_detection(self):
         """Detect qcow v1 images."""
@@ -115,6 +493,125 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(len(payload), info.file_size)
         self.assertIsNone(info.disk_size)
 
+    def test_vmdk_sparse_signature_in_descriptor_probe(self) -> None:
+        """A single leading C can introduce either a CID field or a COWD header."""
+        header = b"COWD" + struct.pack("<IIII", 1, 0, 4096, 128)
+        reader = LateHeaderReader(header.ljust(4096, b"\0"), 65536)
+        source = ByteSource(reader)
+        info = detect(source)
+        self.assertEqual("vmdk", info.format)
+        self.assertEqual(4096 * 512, info.virtual_size)
+        self.assertEqual(128 * 512, info.cluster_size)
+        self.assertEqual(1.0, info.confidence)
+        requests = list(reader.requests)
+        self.assertEqual(1, requests.count((0, 65536)))
+        self.assertEqual(info.to_dict(), detect(source).to_dict())
+        self.assertEqual(requests, reader.requests)
+
+    def test_vmdk_descriptor_probe_resolves_short_preambles(self) -> None:
+        """Embedded descriptor text must not hide a script or an unrelated header."""
+        for prefix, expected in (
+            (b"#!/bin/sh\n", "raw"),
+            (b"#!/bin/sh\n#V2.0 Format\nmodprobe cloop ", "cloop"),
+            (b"Container\n", "raw"),
+            (b"#! comment\n", "vmdk"),
+            (b"CID=fffffffe\n", "vmdk"),
+        ):
+            payload = prefix + b"# Disk DescriptorFile\nRW 2 ZERO\n"
+            reader = LateHeaderReader(payload.ljust(4096, b"\0"), 65536)
+            source = ByteSource(reader)
+            info = detect(source)
+            self.assertEqual(expected, info.format, prefix)
+            self.assertEqual(info.to_dict(), detect(source).to_dict())
+            self.assertEqual(1, reader.requests.count((0, 65536)))
+
+    def test_vmdk_split_interpreter_path(self) -> None:
+        """Whitespace can put the script's interpreter beyond the initial probe."""
+        descriptor = b"# Disk DescriptorFile\nRW 12 ZERO\n"
+        for spaces in (25, 26, 27, 64):
+            prefix = b"#!" + b" " * spaces
+            script = prefix + b"/bin/sh\n" + descriptor
+            self.assertEqual("raw", detect(io.BytesIO(script)).format)
+            comment = prefix + b"comment\n" + descriptor
+            info = detect(io.BytesIO(comment))
+            self.assertEqual(("vmdk", 6144), (info.format, info.virtual_size))
+
+    def test_vmdk_byte_order_marks(self) -> None:
+        """A byte order mark must not hide a script or an unrelated first line."""
+        descriptor = "# Disk DescriptorFile\nRW 12 ZERO\n"
+        for encoding in ("utf-8", "utf-16-le", "utf-16-be"):
+            for prefix, expected in (
+                ("version=1\n", "vmdk"),
+                ("  parentCID=ffffffff\n", "vmdk"),
+                ("\u00a0version=1\n", "raw"),
+                # U+0176 has the same low byte as "v" in UTF-16.
+                ("\u0176ersion=1\n", "raw"),
+                ("Container\n", "raw"),
+                ("#!/bin/sh\n", "raw"),
+                ("#!" + " " * 48 + "/bin/sh\n", "raw"),
+                ("#! comment\n", "vmdk"),
+                ("", "vmdk"),
+            ):
+                payload = ("\ufeff" + prefix + descriptor).encode(encoding)
+                for visible in (1, 2, 28):
+                    reader = LateHeaderReader(payload, 65536)
+                    reader.short_reads[28] = visible
+                    source = ByteSource(reader)
+                    info = detect(source)
+                    self.assertEqual(expected, info.format, (encoding, prefix, visible))
+                    self.assertEqual(6144 if expected == "vmdk" else 512, info.virtual_size)
+                    self.assertEqual(info.to_dict(), detect(source).to_dict())
+
+    def test_vmdk_descriptor_without_line_feed(self) -> None:
+        """A lone carriage return does not start an extent line."""
+        for encoding in ("utf-8", "utf-16-le", "utf-16-be"):
+            payload = "\ufeff# Disk DescriptorFile\rRW 8 ZERO".encode(encoding)
+            info = detect(io.BytesIO(payload))
+            self.assertEqual(("vmdk", None), (info.format, info.virtual_size))
+
+    def test_vmdk_padded_descriptor_extents(self) -> None:
+        """Count the first extent after blank lines, even when it follows a bare #! comment."""
+        for encoding in ("utf-8", "utf-16-le", "utf-16-be"):
+            for padding in (" " * 31000, " \t\r\n" * 7750):
+                for first, expected in (("RW 3 ZERO", 5120), ("RW 3", None)):
+                    text = "\ufeff" + padding + "#!\r\n  " + first + "\n# Disk DescriptorFile\nRDONLY 7 ZERO\n"
+                    payload = text.encode(encoding)
+                    for width in (None, 65536):
+                        reader = LateHeaderReader(payload, width)
+                        source = ByteSource(reader)
+                        info = detect(source)
+                        self.assertEqual(("vmdk", expected), (info.format, info.virtual_size))
+                        requests = list(reader.requests)
+                        self.assertEqual(1, requests.count((0, 65536)))
+                        self.assertEqual(info.to_dict(), detect(source).to_dict())
+                        self.assertEqual(requests, reader.requests)
+
+    def test_vmdk_mixed_padding(self) -> None:
+        """A non-whitespace byte inside a long run of padding must still affect detection."""
+        descriptor = " " * 4096 + "\n# Disk DescriptorFile\nRW 3 ZERO\n"
+        for width in (1024, 2047, 2048, 2049):
+            padding = (" \t\r\n\v\f" * 342)[:width]
+            for lead, token, expected in (("", "x", "raw"), ("#!", "/", "raw"), ("#!", "note", "vmdk")):
+                text = lead + padding + token + descriptor
+                for encoding in ("utf-8", "utf-16-le", "utf-16-be"):
+                    payload = ("\ufeff" + text).encode(encoding)
+                    info = detect(io.BytesIO(payload))
+                    self.assertEqual(expected, info.format, (width, token, encoding))
+
+    def test_vmdk_utf16_comment(self) -> None:
+        """Check complete UTF-16 characters before treating a comment as a script."""
+        for encoding in ("utf-16-le", "utf-16-be"):
+            # U+012F has the same low byte as a slash. The probe can end between its bytes.
+            for initial, expected in (("\u012f", "vmdk"), ("/", "raw")):
+                text = "#! " + initial + "bin/sh\n# Disk DescriptorFile\nRW 8 ZERO\n"
+                payload = text.encode(encoding)
+                for visible in (7, 8):
+                    reader = LateHeaderReader(payload, 65536)
+                    reader.short_reads[28] = visible
+                    info = detect(reader)
+                    self.assertEqual(expected, info.format, (encoding, initial, visible))
+                    self.assertEqual(4096 if expected == "vmdk" else 512, info.virtual_size)
+
     def test_vmdk_sparse_size_metadata(self):
         """Extract VMDK sparse capacity and grain size."""
         payload = bytearray(b"\x00" * 512)
@@ -150,6 +647,21 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual("vmdk", info.format)
         self.assertTrue(info.details["descriptor"])
         self.assertEqual(2048 * 512, info.virtual_size)
+
+    def test_narrower_probe_can_supply_the_signature(self):
+        """A reader may return a complete signature only for smaller requests."""
+        for signature, limit, expected in (
+            (b"QFI\xfb\0\0\0\1", 32, "qcow"),
+            (b"QFI\xfb\0\0\0\3", 28, "qcow2"),
+            (b"\0" * 64 + struct.pack("<IHH", 0xBEDA107F, 1, 1), 95, "vdi"),
+            (b"conectix", 8, "vpc"),
+            (b"connectix", 9, "vpc"),
+        ):
+            for known_size in (True, False):
+                reader = ShortReadReader(signature.ljust(2048, b"\0"), limit, known_size)
+                source = ByteSource(reader)
+                self.assertEqual(expected, detect(source).format)
+                self.assertEqual(expected, detect(source).format)
 
     def test_vdi_detection(self):
         """Detect VDI images."""

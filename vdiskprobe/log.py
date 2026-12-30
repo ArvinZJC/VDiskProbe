@@ -37,7 +37,7 @@ def get_logger(name: str | None = None) -> logging.Logger:
     Returns
     -------
     logging.Logger
-        Logger instance.
+        The package logger or the child named by the suffix.
     """
     if not name:
         return _get_root_logger()
@@ -47,28 +47,25 @@ def get_logger(name: str | None = None) -> logging.Logger:
 def configure_logging(
     level: int | None = logging.INFO, stream: TextIO | None = None, propagate: bool = False
 ) -> logging.Logger:
-    """Configure the VDiskProbe root logger.
+    """Configure the VDiskProbe package logger.
 
     Parameters
     ----------
-    level : int, optional
-        Logging level to apply.
+    level : int or None, optional
+        Package logging level. ``None`` selects ``logging.INFO``.
     stream : TextIO, optional
-        Output stream used by the stream handler. An explicit stream replaces
-        the existing destination; ``None`` preserves it, or uses stderr when
-        creating a handler. Ignored when *propagate* is *True*.
+        An explicit stream replaces the existing destination. ``None`` keeps
+        the current stream or selects stderr for a new handler. Ignored
+        when ``propagate`` is true.
     propagate : bool, optional
-        When *True*, remove null and package stream handlers and enable propagation
-        so that VDiskProbe logs flow to ancestor loggers.  No stream
-        handler is added — the integrator is expected to configure
-        their own handlers on an ancestor logger.  When *False*
-        (default), a stream handler is attached and propagation stays
-        disabled.
+        If true, remove null handlers and the package stream handler and
+        propagate records to ancestor loggers. Otherwise, attach or reuse
+        the package stream handler and disable propagation.
 
     Returns
     -------
     logging.Logger
-        Configured root logger.
+        The configured package logger.
     """
     if level is None:
         level = logging.INFO
@@ -86,9 +83,7 @@ def configure_logging(
                 active_handler = handler
                 break
         if active_handler is None:
-            # Both TextIO and None satisfy StreamHandler; PyCharm cannot resolve this union overload.
-            # noinspection PyTypeChecker
-            active_handler = logging.StreamHandler(stream)
+            active_handler = logging.StreamHandler() if stream is None else logging.StreamHandler(stream)
             setattr(active_handler, "_vdiskprobe_handler", True)
             active_handler.setFormatter(logging.Formatter("%(asctime)s %(name)s [%(levelname)s] %(message)s"))
             logger.addHandler(active_handler)

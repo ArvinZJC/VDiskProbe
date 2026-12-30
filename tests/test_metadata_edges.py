@@ -11,23 +11,13 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests._helpers import decimal_limit
 from tests.test_format_helpers import inspect
-
-# Direct helper tests cover internal parsing and failure paths.
-# noinspection PyProtectedMember
-from vdiskprobe.detectors import _format_helpers as helpers
-from vdiskprobe.detectors.formats import DmgDetector, LuksDetector
+from vdiskprobe.detectors.formats import DmgDetector, LuksDetector, RawDetector, VhdxDetector
 from vdiskprobe.source import ByteSource
 
 
 def test_zero_and_absent_optional_sizes():
-    assert helpers.nonzero(0) is None
-    assert helpers.sector_bytes(None) is None
-    assert helpers.vmdk_sparse_sizes(b"KDMV") == (None, None)
-    assert helpers.vmdk_descriptor_virtual_size(b"# Disk DescriptorFile") is None
-    assert helpers.vpc_subformat_from_type(3) == "dynamic"
-    assert helpers.vpc_subformat_from_type(4) == "differencing"
-    assert helpers.vpc_subformat_from_type(99) is None
     assert inspect(b"QED\0" + b"\0" * 52).cluster_size is None
     vdi = bytearray(72)
     struct.pack_into("<I", vdi, 64, 0xBEDA107F)
@@ -36,13 +26,26 @@ def test_zero_and_absent_optional_sizes():
     assert info.virtual_size is info.cluster_size is None
 
 
+@decimal_limit(0)
 def test_descriptor_bound_when_interpreter_limit_disabled():
-    previous = sys.get_int_max_str_digits()
-    try:
-        sys.set_int_max_str_digits(0)
-        assert helpers.vmdk_descriptor_virtual_size(b"RW " + b"9" * 4300 + b" FLAT disk") is None
-    finally:
-        sys.set_int_max_str_digits(previous)
+    digits = b"9" * sys.int_info.default_max_str_digits
+    info = inspect(b"# Disk DescriptorFile\nRW " + digits + b" FLAT disk")
+    assert info.format == "vmdk"
+    assert info.virtual_size is None
+
+
+@decimal_limit(640)
+def test_sector_rounding_can_exceed_the_decimal_limit():
+    reader = SimpleNamespace(read=lambda o, s: b"", size=10**640 - 1)
+    info = RawDetector().detect(ByteSource(reader))
+    assert info is not None
+    assert info.file_size == reader.size
+    assert info.virtual_size is None
+
+    reader.size -= 511
+    info = RawDetector().detect(ByteSource(reader))
+    assert info is not None
+    assert info.virtual_size == reader.size
 
 
 def test_legacy_sparse_vmdk_sizes():
@@ -77,18 +80,22 @@ def test_dmg_small_source_and_truncated_trailer():
 
 @pytest.mark.parametrize("block_size", [0, 513, 67109376])
 def test_cloop_invalid_blocks_remain_unknown(block_size):
-    source = ByteSource(io.BytesIO(b"\0" * 128 + struct.pack(">II", block_size, 2)))
-    assert helpers.cloop_sizes(source) == (None, None)
+    prefix = b"#!/bin/sh\n#V2.0 Format\nmodprobe cloop ".ljust(128, b"\0")
+    info = inspect(prefix + struct.pack(">II", block_size, 2))
+    assert info.format == "cloop"
+    assert info.virtual_size is info.cluster_size is None
 
 
 def test_bochs_v1_and_unknown_version():
-    header = bytearray(92)
+    header = bytearray(b"Bochs Virtual HD Image".ljust(92, b"\0"))
     struct.pack_into("<I", header, 64, 65536)
     struct.pack_into("<I", header, 80, 4096)
     struct.pack_into("<Q", header, 84, 1048576)
-    assert helpers.bochs_header_sizes(bytes(header)) == (1048576, 4096)
+    info = inspect(header)
+    assert (info.format, info.virtual_size, info.cluster_size) == ("bochs", 1048576, 4096)
     struct.pack_into("<I", header, 64, 7)
-    assert helpers.bochs_header_sizes(bytes(header)) == (None, 4096)
+    info = inspect(header)
+    assert (info.format, info.virtual_size, info.cluster_size) == ("bochs", None, 4096)
 
 
 def vhdx_reader(
@@ -113,7 +120,15 @@ def vhdx_reader(
         region_offset + 32: entries or b"",
     }
     chunks.update(payloads or {})
+    chunks[0] = b"vhdxfile"
     return ByteSource(SimpleNamespace(read=lambda offset, size: chunks.get(offset, b"")[:size]))
+
+
+def assert_vhdx_without_sizes(source):
+    info = VhdxDetector().detect(source)
+    assert info is not None
+    assert info.format == "vhdx"
+    assert info.virtual_size is info.cluster_size is None
 
 
 @pytest.mark.parametrize(
@@ -128,7 +143,7 @@ def vhdx_reader(
     ],
 )
 def test_vhdx_invalid_region_tables_have_no_metadata(source):
-    assert helpers.vhdx_metadata_sizes(source) == (None, None)
+    assert_vhdx_without_sizes(source)
 
 
 @pytest.mark.parametrize(
@@ -141,7 +156,7 @@ def test_vhdx_invalid_region_tables_have_no_metadata(source):
     ],
 )
 def test_vhdx_invalid_metadata_tables_have_no_sizes(source):
-    assert helpers.vhdx_metadata_sizes(source) == (None, None)
+    assert_vhdx_without_sizes(source)
 
 
 @pytest.mark.parametrize(
@@ -158,7 +173,7 @@ def test_vhdx_invalid_metadata_tables_have_no_sizes(source):
 def test_vhdx_invalid_or_truncated_item_has_no_size(guid, length, offset, body):
     entry = uuid.UUID(guid).bytes_le + struct.pack("<IIII", offset, length, 0, 0)
     source = vhdx_reader(entries=entry, payloads={0x50000 + offset: body})
-    assert helpers.vhdx_metadata_sizes(source) == (None, None)
+    assert_vhdx_without_sizes(source)
 
 
 def test_vdi_version_word_keeps_major_and_minor_in_order():
@@ -184,13 +199,11 @@ def test_differencing_vhd_is_not_relabelled_by_dynamic_header():
 
 @pytest.mark.parametrize("limit", [640, 4300])
 def test_vmdk_aggregate_extent_overflow_returns_unknown(limit):
-    previous = sys.get_int_max_str_digits()
-    try:
-        sys.set_int_max_str_digits(limit)
+    with decimal_limit(limit):
         payload = (b"RW " + b"9" * limit + b" FLAT disk\n") * 2
-        assert helpers.vmdk_descriptor_virtual_size(payload) is None
-    finally:
-        sys.set_int_max_str_digits(previous)
+        info = inspect(b"# Disk DescriptorFile\n" + payload)
+        assert info.format == "vmdk"
+        assert info.virtual_size is None
 
 
 @pytest.mark.parametrize(
@@ -298,4 +311,4 @@ def test_vhdx_metadata_table_boundaries(length, offset):
     guid = uuid.UUID("2FA54224-CD1B-4876-B211-5DBED83BF4B8").bytes_le
     entry = guid + struct.pack("<IIII", offset, 8, 0, 0)
     source = vhdx_reader(region_length=length, entries=entry)
-    assert helpers.vhdx_metadata_sizes(source) == (None, None)
+    assert_vhdx_without_sizes(source)

@@ -1,7 +1,22 @@
 # Copyright (c) 2026 IsArvin.
 # This file is part of VDiskProbe. Please refer to the LICENCE file for licence information.
 
-"""Synthetic readers and binary payload helpers."""
+"""Synthetic readers, binary payloads and interpreter settings for tests."""
+
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+
+@contextmanager
+def decimal_limit(limit: int) -> Iterator[None]:
+    """Set a known integer conversion limit and restore the caller's setting."""
+    previous = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(limit)
+        yield
+    finally:
+        sys.set_int_max_str_digits(previous)
 
 
 class CountingReader:

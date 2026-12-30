@@ -19,11 +19,137 @@ from vdiskprobe.errors import RangeNotSupportedError, RemoteSourceError
 from vdiskprobe.http_source import HttpRangeReader
 
 
+class BufferOwner:
+    """Track a buffer's lifetime without retaining it."""
+
+
+class TrackedChunk(bytes):
+    """Make the lifetime of returned bytes observable."""
+
+    def __init__(self, _data):
+        self.owner = BufferOwner()
+
+
 def test_detector_debug_logging(caplog):
     with caplog.at_level(logging.DEBUG, logger="vdiskprobe.detectors"):
         detect(io.BytesIO(b"KDMV"), name="sample")
     assert "trying detector=QcowV1Detector source=sample" in caplog.messages
     assert "detector=VmdkDetector matched format=vmdk source=sample" in caplog.messages
+
+
+def test_reinitialising_a_source_discards_the_previous_header_and_sizes(tmp_path):
+    """Read only the current stream, even when the first header was cached in full."""
+    with io.BytesIO(b"QFI\xfb\0\0\0\3") as first, (tmp_path / "next").open("w+b") as second:
+        source = ByteSource(first)
+        assert detect(source).format == "qcow2"
+        second.write(b"next")
+        second.flush()
+        source.__init__(second)
+        assert source.read_cached(0, 4) is None
+        info = detect(source)
+        assert (info.format, info.file_size) == ("raw", 4)
+        assert info.disk_size == ByteSource(second).get_disk_size()
+        assert second.tell() == 4
+
+
+def test_reinitialising_a_source_discards_pending_http_ranges():
+    """A new reader's range refusal must not consult an earlier HTTP response."""
+
+    class RefusingReader:
+        @staticmethod
+        def read_at(_offset, _size):
+            raise RangeNotSupportedError("range refused")
+
+    opener = Opener(Response(206, b"ab", {"Content-Range": "bytes 0-1/*"}))
+    source = ByteSource(HttpRangeReader(URL, opener=opener))
+    assert source.read(0, 2) == b"ab"
+    source.__init__(RefusingReader())
+    with pytest.raises(RangeNotSupportedError):
+        source.read(2, 1)
+    with io.BytesIO(b"xyz") as stream:
+        source.__init__(stream)
+        assert not source.http_size_was_unknown
+        assert source.last_refused_range is None
+        assert source.read(0, 2) == b"xy"
+
+
+def test_growing_prefix_releases_superseded_buffers():
+    """An exact short read needs its length, but the longer prefix owns the bytes."""
+    owners = []
+    calls = []
+
+    def read(offset, size):
+        calls.append((offset, size))
+        data = TrackedChunk(b"abcd"[: 1 if size == 3 else size])
+        owners.append(ref(data.owner))
+        return data
+
+    source = ByteSource(SimpleNamespace(read=read))
+    assert source.read(0, 3) == b"a"
+    assert source.read(0, 2) == b"ab"
+    assert source.read(0, 3) == b"a"
+    assert source.read(0, 4) == b"abcd"
+    assert source.read(0, 3) == b"abc"
+    assert calls == [(0, 3), (0, 2), (0, 4)]
+    gc.collect()
+    assert owners[0]() is owners[1]() is None
+    assert owners[2]() is not None
+
+
+def test_http_prefix_releases_exact_ranges():
+    """A confirmed end must release older ranges before the next read."""
+    owners = []
+
+    class Reader(HttpRangeReader):
+        def read_at(self, offset, size):
+            data = self.read(offset, size)
+            if offset == 1:
+                chunk = TrackedChunk(data)
+                owners.append(ref(chunk.owner))
+                return chunk
+            return bytearray(data)
+
+    opener = Opener(
+        Response(206, b"a", {"Content-Range": "bytes 0-0/*"}),
+        Response(206, b"b", {"Content-Range": "bytes 1-1/*"}),
+        Response(206, b"abc", {"Content-Range": "bytes 0-2/*"}),
+        Response(416, b"", {"Content-Range": "bytes */3"}),
+    )
+    source = ByteSource(Reader(URL, opener=opener))
+    assert source.read(0, 512) == b"a"
+    assert source.read(1, 512) == b"b"
+    assert source.read(0, 3) == b"abc"
+    assert source.read(1, 512) == b"b"
+    assert owners[0]() is not None
+    assert source.read(3, 1) == b""
+    gc.collect()
+    assert owners[0]() is None
+    assert source.read(1, 512) == b"bc"
+    assert source.read(0, 512) == b"abc"
+    assert len(opener.requests) == 4
+
+
+def test_late_length_keeps_partial_prefix_and_exact_ranges():
+    """Keep earlier short reads when the reported length exceeds the cached prefix."""
+    opener = Opener(
+        Response(206, b"a", {"Content-Range": "bytes 0-0/*"}),
+        Response(206, b"c", {"Content-Range": "bytes 2-2/*"}),
+        Response(206, b"ab", {"Content-Range": "bytes 0-1/*"}),
+        Response(206, b"d", {"Content-Range": "bytes 3-3/4"}),
+        Response(206, b"abcd", {"Content-Range": "bytes 0-3/4"}),
+    )
+    reader = HttpRangeReader(URL, opener=opener)
+    source = ByteSource(reader)
+    assert source.read(0, 512) == b"a"
+    assert source.read(2, 512) == b"c"
+    assert source.read(0, 2) == b"ab"
+    assert reader.read(3, 1) == b"d"
+    assert source.read(0, 512) == b"a"
+    assert source.read(2, 512) == b"c"
+    assert source.read(0, 4) == b"abcd"
+    assert source.read(0, 512) == b"abcd"
+    assert source.read(2, 512) == b"cd"
+    assert len(opener.requests) == 5
 
 
 def test_short_prefix_preserves_later_bytes_and_exact_cache():
@@ -116,13 +242,10 @@ def test_outer_vhd_precedes_guest_signature():
     assert detect(io.BytesIO(payload)).format == "vpc"
 
 
-def test_propagation_removes_only_package_handler(monkeypatch):
-    logger = logging.getLogger("vdiskprobe")
+def test_propagation_removes_only_package_handler(monkeypatch, package_logger):
+    logger = package_logger
     root = logging.getLogger()
     dedicated, inherited, application = io.StringIO(), io.StringIO(), io.StringIO()
-    monkeypatch.setattr(logger, "handlers", [])
-    monkeypatch.setattr(logger, "level", logger.level)
-    monkeypatch.setattr(logger, "propagate", logger.propagate)
     monkeypatch.setattr(root, "handlers", [logging.StreamHandler(inherited)])
     configure_logging(logging.DEBUG, stream=dedicated)
     logger.addHandler(logging.StreamHandler(application))
@@ -133,11 +256,8 @@ def test_propagation_removes_only_package_handler(monkeypatch):
 
 
 @pytest.mark.parametrize("close_previous", [False, True])
-def test_logging_reconfiguration_replaces_explicit_stream(monkeypatch, close_previous):
-    logger = logging.getLogger("vdiskprobe")
-    monkeypatch.setattr(logger, "handlers", [])
-    monkeypatch.setattr(logger, "level", logger.level)
-    monkeypatch.setattr(logger, "propagate", logger.propagate)
+def test_logging_reconfiguration_replaces_explicit_stream(package_logger, close_previous):
+    logger = package_logger
     first, second, application = io.StringIO(), io.StringIO(), io.StringIO()
     configure_logging(logging.INFO, stream=first)
     owned = next(h for h in logger.handlers if getattr(h, "_vdiskprobe_handler", False))
@@ -177,6 +297,27 @@ def test_small_footer_probes_without_ranges(signature, expected):
     payload = b"\0" * 3584 + signature.ljust(512, b"\0")
     responses = [Response(200, payload, {"Content-Length": "4096"}) for _ in range(8)]
     assert detect(HttpRangeReader(URL, opener=Opener(*responses))).format == expected
+
+
+@pytest.mark.parametrize("prefix", [True, False])
+def test_cached_secondary_dmg_trailer_survives_refused_final_sector(prefix):
+    """Use the cached prefix or an exact range without another HTTP request."""
+    payload = bytearray(66048)
+    payload[-1024:-1020] = b"koly"
+    struct.pack_into(">Q", payload, len(payload) - 1024 + 0x1EC, 8)
+    responses = [Response(200, payload, {"Content-Length": "66048"}) for _ in range(3 if prefix else 4)]
+    if not prefix:
+        responses.insert(0, Response(206, payload[-1024:-512], {"Content-Range": "bytes 65024-65535/66048"}))
+    opener = Opener(*responses)
+    source = ByteSource(HttpRangeReader(URL, opener=opener))
+    if prefix:
+        source.read(0, 65536)
+    else:
+        source.read(65024, 512)
+    info = detect(source)
+    assert (info.format, info.virtual_size, info.details) == ("dmg", 4096, {"trailer_offset": 65024})
+    assert all(response.closed for response in responses)
+    assert len(opener.requests) == len(responses)
 
 
 def test_sparse_vmdk_after_short_first_read():
@@ -241,7 +382,18 @@ def test_vmdk_extent_fields_cannot_cross_lines(extent):
     assert info.virtual_size is None
 
 
-@pytest.mark.parametrize("broken", [b"RW\n4 FLAT b", b"RDONLY 4\r\nFLAT b", b"NOACCESS -1 ZERO", b"RW"])
+@pytest.mark.parametrize(
+    "broken",
+    [
+        b"RW\n4 FLAT b",
+        b"RDONLY 4\r\nFLAT b",
+        b"NOACCESS -1 ZERO",
+        b"RW",
+        b"RW 4 # no type",
+        b'RW 4 "disk.vmdk" 0',
+        b"RW 4 0",
+    ],
+)
 def test_incomplete_vmdk_extent_prevents_partial_total(broken):
     """A complete extent must not hide a missing count or type on another line."""
     data = b"# Disk DescriptorFile\nRW 8 FLAT a\n" + broken
@@ -254,7 +406,9 @@ def test_vmdk_positive_extent_sign():
     assert detect(io.BytesIO(payload)).virtual_size == 16777216
 
 
-@pytest.mark.parametrize("extent", [b'\vRW\f+4\rFLAT "b.vmdk" 0', b'RW 4FLAT "b.vmdk" 0', b'RW 4SPARSE "b.vmdk"'])
+@pytest.mark.parametrize(
+    "extent", [b'\vRW\f+4\rFLAT "b.vmdk" 0', b'RW 4FLAT "b.vmdk" 0', b'RW 4SPARSE "b.vmdk"', b"NOACCESS 4ZERO"]
+)
 def test_vmdk_extent_separators(extent):
     """Include the second extent even when its fields use unusual separators."""
     prefix = b'# Disk DescriptorFile\nRW 8 FLAT "a.vmdk" 0\n'

@@ -6,6 +6,7 @@
 import io
 import logging
 
+from vdiskprobe.cli import print_human
 from vdiskprobe.errors import InvalidSourceError, RemoteSourceError, VDiskProbeError
 from vdiskprobe.info import ImageInfo
 from vdiskprobe.log import configure_logging, get_logger
@@ -46,31 +47,46 @@ def test_result_mutability_and_copy():
     assert payload["aliases"] == ["plain"]
 
 
+def test_result_metadata_does_not_depend_on_truth_values():
+    """Explicit mappings and alias iterables can contain data even when false."""
+
+    class Details(dict):
+        def __bool__(self):
+            return False
+
+    class Aliases(tuple):
+        def __bool__(self):
+            return False
+
+    info = ImageInfo("vpc", "description", details=Details(kind="fixed"), aliases=Aliases(["vhd"]))
+    payload = info.to_dict()
+    assert (payload["details"], payload["aliases"]) == ({"kind": "fixed"}, ["vhd"])
+    stream = io.StringIO()
+    print_human(info, stream)
+    assert "kind: fixed" in stream.getvalue().splitlines()
+    assert "aliases: vhd" in stream.getvalue().splitlines()
+
+
 def test_error_hierarchy():
     assert issubclass(InvalidSourceError, VDiskProbeError)
     assert issubclass(RemoteSourceError, VDiskProbeError)
 
 
-def test_logging_configuration():
-    logger = get_logger()
-    previous = (logger.handlers[:], logger.level, logger.propagate)
+def test_logging_configuration(package_logger):
     root_handlers = logging.getLogger().handlers[:]
-    try:
-        logger.handlers.clear()
-        assert any(isinstance(h, logging.NullHandler) for h in get_logger().handlers)
-        assert get_logger("detectors").name == "vdiskprobe.detectors"
-        output = io.StringIO()
-        configure_logging(logging.INFO, output)
-        configure_logging(logging.INFO, output)
-        logger.info("visible message")
-        assert output.getvalue().count("visible message") == 1
-        assert len([h for h in logger.handlers if isinstance(h, logging.StreamHandler)]) == 1
-        configure_logging(propagate=True)
-        assert logger.propagate
-        assert not any(isinstance(h, logging.NullHandler) for h in logger.handlers)
-        assert logging.getLogger().handlers == root_handlers
-    finally:
-        logger.handlers[:], logger.level, logger.propagate = previous
+    assert any(isinstance(h, logging.NullHandler) for h in get_logger().handlers)
+    assert get_logger("detectors").name == "vdiskprobe.detectors"
+    output = io.StringIO()
+    configure_logging(logging.INFO, output)
+    configure_logging(logging.INFO, output)
+    assert not package_logger.propagate
+    package_logger.info("visible message")
+    assert output.getvalue().count("visible message") == 1
+    assert len([h for h in package_logger.handlers if isinstance(h, logging.StreamHandler)]) == 1
+    configure_logging(propagate=True)
+    assert package_logger.propagate
+    assert not any(isinstance(h, logging.NullHandler) for h in package_logger.handlers)
+    assert logging.getLogger().handlers == root_handlers
 
 
 def test_package_import_installs_null_handler_without_configuring_root():

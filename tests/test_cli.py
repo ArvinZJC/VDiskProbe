@@ -17,19 +17,11 @@ import pytest
 
 from vdiskprobe.version import __version__
 
-from vdiskprobe import cli
+from vdiskprobe import cli, detect
 from vdiskprobe.errors import InvalidSourceError
 from vdiskprobe.info import ImageInfo
 
-
-@pytest.fixture(autouse=True)
-def isolate_logger():
-    logger = logging.getLogger("vdiskprobe")
-    state = logger.handlers[:], logger.level, logger.propagate
-    logger.handlers.clear()
-    yield
-    logger.handlers[:], level, logger.propagate = state
-    logger.setLevel(level)
+pytestmark = pytest.mark.usefixtures("package_logger")
 
 
 def test_module_entry_point_and_import(monkeypatch, capsys: pytest.CaptureFixture[str]):
@@ -45,7 +37,13 @@ def test_module_entry_point_and_import(monkeypatch, capsys: pytest.CaptureFixtur
 
 @pytest.mark.parametrize(
     "args, level",
-    [([], logging.WARNING), (["-v"], logging.INFO), (["-vv"], logging.DEBUG), (["-vvv", "-q"], logging.ERROR)],
+    [
+        ([], logging.WARNING),
+        (["-v"], logging.INFO),
+        (["-vv"], logging.DEBUG),
+        (["--quiet"], logging.ERROR),
+        (["-vvv", "-q"], logging.ERROR),
+    ],
 )
 def test_log_levels(args, level):
     assert cli.resolve_log_level(cli.build_parser().parse_args(args)) == level
@@ -79,7 +77,7 @@ def test_json_output(tmp_path, capsys: pytest.CaptureFixture[str]):
     assert payload["file_size"] == 8
     assert payload["virtual_size"] is None
     assert payload["source_name"] == str(path)
-    assert out == json.dumps(payload, sort_keys=True, indent=2) + os.linesep
+    assert out == json.dumps(payload, sort_keys=True, indent=2) + "\n"
     assert err == ""
 
 
@@ -93,6 +91,99 @@ def test_list_formats_precedes_json(capsys: pytest.CaptureFixture[str]):
     assert "(aliases: vhd)" in out
     assert "raw:" in out
     assert not err
+
+
+def test_text_stream_translates_line_endings_once(monkeypatch):
+    """A stream that converts LF to CRLF must not receive a second carriage return."""
+    monkeypatch.setattr(os, "linesep", "\r\n")
+    buffer = io.BytesIO()
+    with io.TextIOWrapper(buffer, encoding="utf-8", newline="\r\n") as stream:
+        cli.print_formats(stream)
+        cli.print_human(ImageInfo("raw", "Raw image"), stream)
+        stream.flush()
+        report = buffer.getvalue()
+    assert b"\r\nraw:" in report
+    assert b"\r\nformat: raw\r\n" in report
+    assert b"\r\r\n" not in report
+
+
+@pytest.mark.parametrize(
+    "name, expected", [(0, "0"), (b"disk.raw", "disk.raw"), ("", "<unknown>"), (None, "<unknown>")]
+)
+def test_human_report_stream_names(name, expected):
+    """Distinguish descriptor zero from a missing name and display the filename itself."""
+    stream = io.StringIO()
+    cli.print_human(ImageInfo("raw", "Raw image", source_name=name), stream)
+    assert stream.getvalue().splitlines()[0] == f"path: {expected}"
+
+
+def test_human_report_uses_the_stream_name_protocol():
+    """Use the descriptor or filesystem name without testing the object's truth value."""
+
+    class Filename:
+        def __fspath__(self):
+            return b"disk.raw"
+
+        def __bool__(self):
+            raise AssertionError("stream names need no truth value")
+
+    class Descriptor(Filename):
+        def __index__(self):
+            return 0
+
+    for name, expected in [(Filename(), "disk.raw"), (Descriptor(), "0")]:
+        info = ImageInfo("raw", "Raw image", source_name=name)
+        stream = io.StringIO()
+        cli.print_human(info, stream)
+        assert stream.getvalue().splitlines()[0] == f"path: {expected}"
+        assert info.source_name is name
+
+
+def test_descriptor_and_label(tmp_path):
+    """The same string can identify a descriptor for FileIO or supply an explicit label."""
+
+    class Label(str):
+        def __index__(self):
+            return descriptor
+
+    name = Label("disk.raw")
+    with (tmp_path / "other.raw").open("w+b") as owner:
+        descriptor = owner.fileno()
+        with io.FileIO(name, closefd=False) as source:
+            unnamed = detect(source)
+            labelled = detect(source, name=name)
+        assert unnamed.source_name is name
+        assert os.fstat(descriptor).st_size == 0
+        for info, expected in [(unnamed, descriptor), (labelled, "disk.raw")]:
+            assert info.to_dict()["source_name"] == expected
+            stream = io.StringIO()
+            cli.print_human(info, stream)
+            assert stream.getvalue().splitlines()[0] == f"path: {expected}"
+
+
+def test_human_report_preserves_source_label():
+    """Keep a non-empty label and display its text even with custom formatting."""
+
+    class Label(str):
+        def __bool__(self):
+            return False
+
+        def __ne__(self, value: object, /) -> bool:
+            raise AssertionError("a label needs no comparison")
+
+        def __format__(self, format_spec: str, /) -> str:
+            return "other"
+
+    label = Label("disk.raw")
+    with io.BytesIO(b"raw") as source:
+        source.name = "original"
+        info = detect(source, name=label)
+        assert info.source_name is label
+        assert detect(source, name="").source_name == "original"
+        assert detect(source, name=Label("")).source_name == "original"
+    stream = io.StringIO()
+    cli.print_human(info, stream)
+    assert stream.getvalue().splitlines()[0] == "path: disk.raw"
 
 
 def test_human_output_and_optional_fields():
@@ -115,6 +206,21 @@ def test_human_output_and_optional_fields():
 
 
 @pytest.mark.parametrize(
+    "encoding, expected",
+    [("ascii", r"\u20ac-\u78c1\u76d8"), ("cp1252", r"€-\u78c1\u76d8"), ("utf-8", "€-磁盘")],
+)
+def test_human_output_with_a_restricted_encoding(encoding, expected):
+    """A redirected report must preserve the characters the stream can represent."""
+    info = ImageInfo("qcow2", "QEMU", source_name="€-磁盘.qcow2")
+    buffer = io.BytesIO()
+    with io.TextIOWrapper(buffer, encoding=encoding, newline="") as stream:
+        cli.print_human(info, stream)
+        stream.flush()
+        lines = buffer.getvalue().decode(encoding).splitlines()
+    assert lines[:2] == [f"path: {expected}.qcow2", "format: qcow2"]
+
+
+@pytest.mark.parametrize(
     "value, expected",
     [
         (0, "0 bytes (0 bytes)"),
@@ -133,9 +239,7 @@ def test_errors_stay_on_stderr(monkeypatch, error, capsys: pytest.CaptureFixture
     def fail(_path):
         raise error
 
-    # Patch the imported function where the CLI looks it up.
-    # noinspection PyUnresolvedReferences
-    monkeypatch.setattr(cli, "detect_path", fail)
+    monkeypatch.setattr("vdiskprobe.cli.detect_path", fail)
     assert cli.main(["disk"]) == 1
     out: str
     err: str
@@ -145,15 +249,41 @@ def test_errors_stay_on_stderr(monkeypatch, error, capsys: pytest.CaptureFixture
     assert str(error) in err
 
 
-def test_unexpected_programming_errors_propagate(monkeypatch):
-    def fail(_path):
-        raise RuntimeError("bug")
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError("missing"),
+        InvalidSourceError("invalid €-磁盘"),
+        UnicodeEncodeError("ascii", "€-磁盘", 0, 1, "invalid path"),
+    ],
+)
+def test_diagnostics_with_a_restricted_encoding(monkeypatch, error, capsys: pytest.CaptureFixture[str]):
+    """Keep encodable text in a diagnostic and escape only the unsupported characters."""
 
-    # Patch the imported function where the CLI looks it up.
-    # noinspection PyUnresolvedReferences
-    monkeypatch.setattr(cli, "detect_path", fail)
-    with pytest.raises(RuntimeError, match="bug"):
+    def fail(_path):
+        raise error
+
+    monkeypatch.setattr("vdiskprobe.cli.detect_path", fail)
+    buffer = io.BytesIO()
+    with io.TextIOWrapper(buffer, encoding="cp1252") as stream, monkeypatch.context() as patch:
+        patch.setattr(sys, "stderr", stream)
+        assert cli.main(["--json", "€-磁盘"]) == 1
+        stream.flush()
+        text = buffer.getvalue().decode("cp1252")
+    assert text.startswith("vdiskprobe: ")
+    assert r"€-\u78c1\u76d8" in text
+    assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("error", [RuntimeError("bug"), UnicodeEncodeError("ascii", "磁", 0, 1, "unrelated text")])
+def test_unexpected_programming_errors_propagate(monkeypatch, error):
+    def fail(_path):
+        raise error
+
+    monkeypatch.setattr("vdiskprobe.cli.detect_path", fail)
+    with pytest.raises(type(error)) as caught:
         cli.main(["disk"])
+    assert caught.value is error
 
 
 def test_subprocess_entry_points(tmp_path):
@@ -181,10 +311,9 @@ def test_large_descriptor_size_does_not_overflow_human_output(tmp_path, capsys: 
     assert not err
 
 
-def test_malformed_url_is_a_source_error(capsys: pytest.CaptureFixture[str]):
-    # URL syntax only; this literal is never used for a network request.
-    # noinspection HttpUrlsUsage
-    assert cli.main(["http://[bad"]) == 1
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_malformed_url_is_a_source_error(scheme, capsys: pytest.CaptureFixture[str]):
+    assert cli.main([f"{scheme}://[bad"]) == 1
     out: str
     err: str
     out, err = capsys.readouterr()

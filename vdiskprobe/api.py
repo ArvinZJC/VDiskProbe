@@ -4,6 +4,7 @@
 """High-level convenience API for VDiskProbe."""
 
 import os
+from collections.abc import Callable
 
 from vdiskprobe.detectors import build_default_registry as _build_default_registry
 from vdiskprobe.detectors.base import DetectorRegistry
@@ -76,9 +77,7 @@ def detect(source: object, registry: DetectorRegistry | None = None, name: str |
 def detect_url(url: str, registry: DetectorRegistry | None = None) -> ImageInfo:
     """Detect the image format of an HTTP or HTTPS URL."""
     if not is_http_url(url):
-        # URL syntax only; this literal is never used for a network request.
-        # noinspection HttpUrlsUsage
-        raise InvalidSourceError("url must use http:// or https://")
+        raise InvalidSourceError("URL must use HTTP or HTTPS and include a host")
     reader = _HTTP_READER_CLASS(url)
     return inspect_source(reader, registry=registry, name=url)
 
@@ -98,14 +97,16 @@ def detect_path(path: str | os.PathLike[str], registry: DetectorRegistry | None 
     ImageInfo
         Detected image information record.
     """
-    # Both str and PathLike[str] are valid; PyCharm cannot resolve the generic union overload.
-    # noinspection PyTypeChecker
-    path = os.fspath(path)
+    # Both supported input types use the text-path overload.
+    fspath: Callable[[str | os.PathLike[str]], str] = os.fspath
+    path = fspath(path)
     if is_http_url(path):
         return detect_url(path, registry=registry)
+    if type(path) is not str:
+        # open() would use a string's __index__ as a descriptor and close it on exit.
+        path = str.__str__(path) if isinstance(path, str) else bytes.__bytes__(path)
     with open(path, "rb") as handle:
-        info = inspect_source(handle, registry=registry, name=path)
-    return info
+        return inspect_source(handle, registry=registry)
 
 
 def build_default_registry() -> DetectorRegistry:

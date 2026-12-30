@@ -8,10 +8,10 @@ import struct
 
 import pytest
 
-from tests._helpers import CountingReader, ValueReader
+from tests._helpers import CountingReader, ValueReader, decimal_limit
 from vdiskprobe.detectors import build_default_registry
 
-# Direct helper tests cover internal parsing and failure paths.
+# Test the private parsers directly, including inputs filtered out by the detectors.
 # noinspection PyProtectedMember
 from vdiskprobe.detectors import _format_helpers as helpers
 from vdiskprobe.source import ByteSource
@@ -89,6 +89,16 @@ def test_endian_helpers(name, payload, expected):
     assert getattr(helpers, name)(payload) == expected
 
 
+def test_missing_fields_and_unrecognised_disk_types():
+    assert helpers.nonzero(0) is None
+    assert helpers.sector_bytes(None) is None
+    assert helpers.vmdk_sparse_sizes(b"KDMV") == (None, None)
+    assert helpers.vmdk_descriptor_virtual_size(b"# Disk DescriptorFile") is None
+    assert helpers.vpc_subformat_from_type(3) == "dynamic"
+    assert helpers.vpc_subformat_from_type(4) == "differencing"
+    assert helpers.vpc_subformat_from_type(99) is None
+
+
 def test_secondary_dmg_trailer_and_short_metadata():
     payload = bytearray(2048)
     payload[1024:1028] = b"koly"
@@ -145,6 +155,7 @@ def test_vhdx_metadata_reads_only_required_known_fields():
     assert not any(offset >= metadata + 132 for offset, _ in reader.requests)
 
 
+@decimal_limit(4300)
 def test_oversized_descriptor_metadata_remains_unknown():
     payload = b"# Disk DescriptorFile\nRW 2 FLAT valid\nRW " + b"9" * 5000 + b" FLAT huge\n"
     info = inspect(payload)
@@ -157,18 +168,43 @@ def test_oversized_descriptor_metadata_remains_unknown():
 
 @pytest.mark.parametrize(
     "prefix,expected",
-    [(b"\0" * (63 * 512), "raw"), (b"vhdxfile", "vhdx"), (b"data ", "raw"), (b"# comment\0\0", "raw")],
-    ids=["guest-sector", "vhdx", "text", "binary-padding"],
+    [
+        (b"\0" * (63 * 512), "raw"),
+        (b"vhdxfile", "vhdx"),
+        (b"data ", "raw"),
+        (b"# comment\0\0", "raw"),
+        (b"#!/bin/sh\n", "raw"),
+    ],
+    ids=["guest-sector", "vhdx", "text", "binary-padding", "script"],
 )
 def test_embedded_descriptor_does_not_hide_outer_format(prefix, expected):
     assert inspect(prefix + b"# Disk DescriptorFile\nRW 12 FLAT disk\n").format == expected
 
 
-@pytest.mark.parametrize("prefix", [b"# comment\n" * 20, b" " * 80, b"\xef\xbb\xbf", b""])
+@pytest.mark.parametrize("prefix", [b"# comment\n" * 20, b"#! comment\n", b" " * 80, b"\xef\xbb\xbf", b""])
 def test_descriptor_preambles(prefix):
     text = prefix + b'version=1\nCID=12345678\ncreateType="monolithicFlat"\nRW 2 FLAT disk\n'
     info = inspect(text)
     assert (info.format, info.virtual_size) == ("vmdk", 1024)
+
+
+DESCRIPTOR_FIELDS = (
+    "CID=12345678",
+    "parentCID=ffffffff",
+    'createType="monolithicFlat"',
+    'encoding="UTF-8"',
+    "version=1",
+)
+
+
+@pytest.mark.parametrize("first", DESCRIPTOR_FIELDS)
+def test_split_descriptor_preamble(first):
+    """A short probe may end partway through the first field after blank lines."""
+    lines = [first] + [field for field in DESCRIPTOR_FIELDS if field != first]
+    body = "\n".join(lines) + '\nRW 16384 FLAT "disk.vmdk" 0\n'
+    for visible in range(1, first.index("=")):
+        info = inspect(("\n" * (28 - visible) + body).encode("ascii"))
+        assert (info.format, info.virtual_size) == ("vmdk", 8388608), (first, visible)
 
 
 @pytest.mark.parametrize("encoding", ["utf-16-be", "utf-16-le"])
@@ -186,7 +222,17 @@ def test_utf16_descriptor_uses_aligned_terminator(encoding, prefix):
 
 
 @pytest.mark.parametrize(
-    "prefix,expected,count", [(b"\0", "raw", 4), (b" ", "raw", 4), (b"KDMV", "vmdk", 1), (b"conectix", "vpc", 2)]
+    "prefix,expected,count",
+    [
+        (b"\0", "raw", 4),
+        (b"#", "raw", 4),
+        (b"\0#", "raw", 4),
+        (b"\xff\xfe", "raw", 4),
+        (b"\xfe\xff", "raw", 4),
+        (b" ", "raw", 4),
+        (b"KDMV", "vmdk", 1),
+        (b"conectix", "vpc", 2),
+    ],
 )
 def test_binary_probe_budget(prefix, expected, count):
     reader = CountingReader(prefix.ljust(131072, b"\0"))

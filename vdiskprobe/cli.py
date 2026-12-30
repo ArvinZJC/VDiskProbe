@@ -7,11 +7,10 @@ import argparse
 from decimal import Decimal
 import json
 import logging
-import os
 import sys
 from typing import TextIO
 
-from vdiskprobe.info import ImageInfo
+from vdiskprobe.info import ImageInfo, serialise_stream_name
 from vdiskprobe.api import detect_path, get_default_registry
 from vdiskprobe.errors import VDiskProbeError
 from vdiskprobe.log import configure_logging
@@ -114,7 +113,7 @@ def print_formats(stream: TextIO) -> None:
         mode = "read-only" if metadata.get("read_only") else "read-write"
         line = "{0}: {1} [{2}]{3}".format(metadata["format"], metadata["description"], mode, alias_suffix)
         write(line)
-        write(os.linesep)
+        write("\n")
 
 
 def print_human(info: ImageInfo, stream: TextIO) -> None:
@@ -127,9 +126,14 @@ def print_human(info: ImageInfo, stream: TextIO) -> None:
     stream : object
         Text output stream.
     """
-    write = getattr(stream, "write")
+    name = info.source_name
+    if name is not None and type(name) is not str:
+        name = serialise_stream_name(name)
+        if isinstance(name, str):
+            # A string-valued enum can format as the member name instead of the filename.
+            name = str.__str__(name)
     lines = [
-        "path: {0}".format(info.source_name or "<unknown>"),
+        "path: {0}".format("<unknown>" if name is None or name == "" else name),
         "format: {0}".format(info.format),
         "description: {0}".format(info.description),
     ]
@@ -150,11 +154,19 @@ def print_human(info: ImageInfo, stream: TextIO) -> None:
     )
     if info.aliases:
         lines.append("aliases: {0}".format(", ".join(info.aliases)))
-    if info.details:
-        for key in sorted(info.details):
-            lines.append("{0}: {1}".format(key, info.details[key]))
-    write(os.linesep.join(lines))
-    write(os.linesep)
+    for key in sorted(info.details):
+        lines.append("{0}: {1}".format(key, info.details[key]))
+    _write_text(stream, "\n".join(lines))
+    stream.write("\n")
+
+
+def _write_text(stream: TextIO, text: str) -> None:
+    """Keep representable characters in reports and diagnostics."""
+    try:
+        stream.write(text)
+    except UnicodeEncodeError:
+        encoding = stream.encoding or "ascii"
+        stream.write(text.encode(encoding, "backslashreplace").decode(encoding))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -180,16 +192,18 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("the following arguments are required: path")
     try:
         info = detect_path(args.path)
-    except OSError as exc:
-        sys.stderr.write("vdiskprobe: unable to read {0}: {1}{2}".format(args.path, exc, os.linesep))
+    except (OSError, UnicodeEncodeError) as exc:
+        if isinstance(exc, UnicodeEncodeError) and exc.object != args.path:
+            raise
+        _write_text(sys.stderr, "vdiskprobe: unable to read {0}: {1}\n".format(args.path, exc))
         return 1
     except VDiskProbeError as exc:
-        sys.stderr.write("vdiskprobe: {0}{1}".format(exc, os.linesep))
+        _write_text(sys.stderr, "vdiskprobe: {0}\n".format(exc))
         return 1
     if args.json:
         payload = json.dumps(info.to_dict(), sort_keys=True, indent=2)
         sys.stdout.write(payload)
-        sys.stdout.write(os.linesep)
+        sys.stdout.write("\n")
     else:
         print_human(info, sys.stdout)
     return 0
