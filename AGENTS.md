@@ -30,13 +30,14 @@
 
 ## Changelog policy
 
-- Collect user-visible and runtime-facing changes under an undated `## Unreleased` heading in `CHANGELOG.md`.
-- Exclude internal-only test, coverage, formatting, ignore-file, and agent-workflow changes unless they materially affect users.
-- List releases newest first. At release time, replace `## Unreleased` with `## <version> - YYYY-MM-DD`. Omit empty sections.
-- Use the applicable level-three headings in the order `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed` and `Security`. Describe each change once, focusing on its effect on users.
-- Describe changes relative to the immediately preceding release. The first release may describe the initial features and public API.
-- Verify release versions and dates against Git tags and the version source defined in the README versioning policy.
-- If older entries need archiving, move complete major-series sections into linked `changelogs/*.md` files without duplicating or rewriting their entries.
+- Maintain [CHANGELOG.md](CHANGELOG.md) for readers of the release notes. Follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) for structure and PEP 440 for versions.
+- Collect user-visible and runtime changes under an undated `## Unreleased` heading. Omit internal test, coverage, formatting, ignore-file and workflow changes unless they materially affect users.
+- List releases newest first. At release time, replace `## Unreleased` with `## <version> - YYYY-MM-DD`. Omit empty sections and add a new Unreleased section when the next change lands.
+- Use the applicable level-three headings in the order `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed` and `Security`. Group related changes and describe each effect once. Highlight breaking changes and any action users need to take.
+- Describe only changes since the preceding release. The first release may describe the initial features and public API. Check the actual changes between revisions, including any pre-releases.
+- Verify release boundaries against the Git tags and the [version source](README.md#versioning). Use the release date. If a tag points to a later commit, check the published files on PyPI and the version history before changing a date.
+- Link Unreleased to the GitHub comparison from the latest tag to `dev`. Replace the branch with the release tag when finalising the entry. Link the first release to its PyPI page.
+- If the active file becomes unwieldy, move complete major-series sections to linked `changelogs/*.md` archives. Preserve the text and order. Each release must appear exactly once across the active changelog and its archives.
 
 ## Commit style
 
