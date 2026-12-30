@@ -96,9 +96,21 @@ def test_clean_artifact_install(artifacts, tmp_path, kind):
 
 
 def test_sdist_tests_can_be_collected(artifacts, tmp_path):
+    project = (tmp_path / f"vdiskprobe-{PROJECT_VERSION}").resolve()
     with tarfile.open(artifacts["sdist"]) as archive:
-        archive.extractall(tmp_path, filter="data")
-    project = tmp_path / f"vdiskprobe-{PROJECT_VERSION}"
+        # Python before 3.11.4 lacks extraction filters. Copy only regular files under the expected project root.
+        for member in archive:
+            if member.isdir():
+                continue
+            target = (tmp_path / member.name).resolve()
+            if not member.isfile() or not target.is_relative_to(project):
+                pytest.fail(f"Unexpected source archive member {member.name!r}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            source = archive.extractfile(member)
+            assert source is not None, member.name
+            with source, target.open("xb") as destination:
+                while chunk := source.read(64 * 1024):
+                    destination.write(chunk)
     env = os.environ.copy()
     env.pop("PYTHONPATH", None)
     output = run([sys.executable, "-m", "pytest", "--collect-only", "-o", "addopts=", "tests"], project, env)
